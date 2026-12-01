@@ -240,7 +240,13 @@ class ProfilesStore(context: Context) {
                 ?: return@withContext Result.failure(IllegalArgumentException("В подписке не указано название"))
             importProfilesToGroup(groupName, parsed.profiles, fromSubscription = true)
             val groupId = findGroupByName(groupName)?.id ?: ""
-            val id = UUID.randomUUID().toString()
+            // Если пользователь обновил ссылку (например, с IP VPS на Yandex S3) для того же
+            // устройства/группы, обновляем существующую карточку вместо создания дубля с общим groupId.
+            val existingSubs = subscriptions.first()
+            val existing = existingSubs.firstOrNull {
+                it.url.equals(trimmedUrl, ignoreCase = true) || (groupId.isNotBlank() && it.groupId == groupId)
+            }
+            val id = existing?.id ?: UUID.randomUUID().toString()
             val sub = ProfileSubscription(
                 id = id,
                 name = groupName,

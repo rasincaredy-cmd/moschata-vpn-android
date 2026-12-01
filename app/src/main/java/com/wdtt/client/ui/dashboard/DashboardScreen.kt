@@ -157,6 +157,7 @@ fun DashboardScreen(
     var showSettingsSheet by rememberSaveable { mutableStateOf(false) }
     var showWhiteListDetails by rememberSaveable { mutableStateOf(false) }
     var showBypassDisclaimerDialog by rememberSaveable { mutableStateOf(false) }
+    var bypassDisclaimerSeenThisSession by rememberSaveable { mutableStateOf(false) }
     var pendingBypassConnect by rememberSaveable { mutableStateOf(false) }
     var unbindTargetProfile by remember { mutableStateOf<ConnectionProfile?>(null) }
     var unbindBusy by remember { mutableStateOf(false) }
@@ -248,7 +249,7 @@ fun DashboardScreen(
             showProfilesSheet = true
             return
         }
-        if (targetMode == DashboardVpnMode.BYPASS && !bypassDisclaimerDismissed) {
+        if (targetMode == DashboardVpnMode.BYPASS && !bypassDisclaimerDismissed && !bypassDisclaimerSeenThisSession) {
             pendingBypassConnect = false
             showBypassDisclaimerDialog = true
             return
@@ -463,7 +464,8 @@ fun DashboardScreen(
                             !tunnelRunning &&
                             !tunnelConnecting &&
                             selectedMode == DashboardVpnMode.BYPASS &&
-                            !bypassDisclaimerDismissed
+                            !bypassDisclaimerDismissed &&
+                            !bypassDisclaimerSeenThisSession
                         ) {
                             pendingBypassConnect = true
                             showBypassDisclaimerDialog = true
@@ -1108,6 +1110,7 @@ fun DashboardScreen(
                 Button(
                     onClick = {
                         showBypassDisclaimerDialog = false
+                        bypassDisclaimerSeenThisSession = true
                         val startAfter = pendingBypassConnect
                         pendingBypassConnect = false
                         scope.launch {
@@ -1134,6 +1137,7 @@ fun DashboardScreen(
                     OutlinedButton(
                         onClick = {
                             showBypassDisclaimerDialog = false
+                            bypassDisclaimerSeenThisSession = true
                             val startAfter = pendingBypassConnect
                             pendingBypassConnect = false
                             applyModeSwitch(DashboardVpnMode.BYPASS, alsoStart = startAfter)
