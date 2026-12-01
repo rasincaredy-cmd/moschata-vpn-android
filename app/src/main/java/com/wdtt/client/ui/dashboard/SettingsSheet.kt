@@ -51,7 +51,6 @@ fun SettingsSheet(
     val extendedNotificationStats by settingsStore.extendedNotificationStats.collectAsStateWithLifecycle(initialValue = false)
     val yandexDocsEnabled by settingsStore.yandexDocsEnabled.collectAsStateWithLifecycle(initialValue = false)
     val developerModeEnabled by settingsStore.developerModeEnabled.collectAsStateWithLifecycle(initialValue = false)
-    val devAllowBypassOnFreeNet by settingsStore.devAllowBypassOnFreeNet.collectAsStateWithLifecycle(initialValue = false)
     val goDnsPreset by settingsStore.goDnsPreset.collectAsStateWithLifecycle(initialValue = "yandex")
     val detailedLogs by settingsStore.detailedLogs.collectAsStateWithLifecycle(initialValue = false)
     val currentProfileName by settingsStore.currentProfileName.collectAsStateWithLifecycle(initialValue = "")
@@ -511,19 +510,25 @@ fun SettingsSheet(
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
                             Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
-                                Text("Игнорировать запрет Обхода БС", style = MaterialTheme.typography.bodyMedium)
+                                Text("Подсказка про Обход БС", style = MaterialTheme.typography.bodyMedium)
                                 Text(
-                                    "Разрешить тестировать Обход БС даже при свободном интернете",
+                                    "Сбросить отметку «Не показывать» для проверки окна",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                             }
-                            Switch(
-                                checked = devAllowBypassOnFreeNet,
-                                onCheckedChange = { checked ->
-                                    scope.launch { settingsStore.saveDevAllowBypassOnFreeNet(checked) }
-                                }
-                            )
+                            OutlinedButton(
+                                onClick = {
+                                    scope.launch {
+                                        settingsStore.saveBypassDisclaimerDismissed(false)
+                                        Toast.makeText(context, "Подсказка будет показана снова", Toast.LENGTH_SHORT).show()
+                                    }
+                                },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                modifier = Modifier.height(32.dp)
+                            ) {
+                                Text("Сбросить", fontSize = 12.sp)
+                            }
                         }
                     }
                 }

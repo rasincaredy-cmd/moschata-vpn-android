@@ -49,7 +49,7 @@ class WhiteListCatalogTest {
     }
 
     @Test
-    fun testBypassGate_blocksWhenFreeInternetWithoutVpn() {
+    fun testBypassGate_allowsManualStartAndReportsFreeInternet() {
         val freeOperatorReport = DetectionReport(
             state = WhiteListDetector.NetworkState.FULL_INTERNET,
             externalProbes = emptyList(),
@@ -57,12 +57,10 @@ class WhiteListCatalogTest {
             durationMs = 150L,
             viaVpn = false
         )
-        assertTrue(WhiteListDetectorManager.isBypassBlockedByFreeInternet(freeOperatorReport))
+        assertTrue(WhiteListDetectorManager.isFreeInternetDetected(freeOperatorReport))
+        assertFalse(WhiteListDetectorManager.isBypassBlockedByFreeInternet(freeOperatorReport))
         val gate = WhiteListDetectorManager.evaluateGate(freeOperatorReport)
-        assertFalse(gate.allowed)
-        // Developer mode override unlocks bypass for testing even on free internet
-        assertFalse(WhiteListDetectorManager.isBypassBlockedByFreeInternet(freeOperatorReport, devAllowBypassOnFreeNet = true))
-        assertTrue(WhiteListDetectorManager.evaluateGate(freeOperatorReport, devAllowBypassOnFreeNet = true).allowed)
+        assertTrue(gate.allowed)
     }
 
     @Test

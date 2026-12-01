@@ -13,6 +13,11 @@ object TunnelControl {
 
     fun startFromSavedSettings(context: Context) {
         val appContext = context.applicationContext
+        // Фиксируем переход в Connecting синхронно до чтения DataStore, чтобы ни шторка,
+        // ни 1-секундный watchdog TunnelService не потеряли и не оборвали холодный старт.
+        if (!TunnelManager.running.value) {
+            TunnelManager.beginConnecting("Подключение…")
+        }
         val startIntent = Intent(appContext, TunnelService::class.java).apply {
             action = "START_SAVED"
         }

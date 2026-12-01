@@ -53,7 +53,7 @@ object RawTunEngine {
 
                 diag("ensureVpnService(): instance currently ${if (RawTunVpnService.instance == null) "NULL" else "already set"}")
                 ensureVpnService(app)
-                val vpn = waitForVpnService()
+                val vpn = waitForVpnService(app)
                 if (vpn == null) {
                     diag("waitForVpnService() TIMED OUT after 8s — RawTunVpnService.onCreate() never ran (service not started by Android?)", isError = true)
                     error("RawTunVpnService не поднялся")
@@ -169,13 +169,22 @@ object RawTunEngine {
     private fun ensureVpnService(app: Context) {
         if (RawTunVpnService.instance != null) return
         val intent = Intent(app, RawTunVpnService::class.java)
-        app.startService(intent)
+        runCatching {
+            app.startService(intent)
+        }.onFailure { err ->
+            diag("ensureVpnService startService error: ${err.message}", isError = true)
+        }
     }
 
-    private suspend fun waitForVpnService(): RawTunVpnService? {
+    private suspend fun waitForVpnService(app: Context): RawTunVpnService? {
         return withTimeoutOrNull(8_000) {
+            var ticks = 0
             while (RawTunVpnService.instance == null) {
                 delay(50)
+                ticks++
+                if (ticks % 5 == 0) {
+                    ensureVpnService(app)
+                }
             }
             RawTunVpnService.instance
         }

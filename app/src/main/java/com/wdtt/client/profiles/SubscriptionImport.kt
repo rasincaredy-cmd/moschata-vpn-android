@@ -26,26 +26,44 @@ object SubscriptionImport {
         return match?.value?.trimEnd('.', ',', ';', ')') ?: trimmed
     }
 
+    private fun fetchRaw(targetUrl: String): Pair<Int, String> {
+        val conn = (URL(targetUrl).openConnection() as HttpURLConnection).apply {
+            connectTimeout = 20_000
+            readTimeout = 20_000
+            instanceFollowRedirects = true
+            requestMethod = "GET"
+            setRequestProperty("Accept", "application/json, text/plain, */*")
+            setRequestProperty("User-Agent", "MoschataVPN-Subscription/1.0")
+        }
+        val code = conn.responseCode
+        val body = if (code in 200..299) {
+            conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+        } else {
+            ""
+        }
+        conn.disconnect()
+        return code to body
+    }
+
     suspend fun fetch(url: String): Result<ParsedRemoteSubscription> = withContext(Dispatchers.IO) {
         try {
             val trimmed = extractSubscriptionUrl(url)
             if (!trimmed.startsWith("http://", ignoreCase = true) && !trimmed.startsWith("https://", ignoreCase = true)) {
                 return@withContext Result.failure(IllegalArgumentException("Адрес подписки должен начинаться с http:// или https://"))
             }
-            val conn = (URL(trimmed).openConnection() as HttpURLConnection).apply {
-                connectTimeout = 20_000
-                readTimeout = 20_000
-                requestMethod = "GET"
-                setRequestProperty("Accept", "application/json, text/plain, */*")
-                setRequestProperty("User-Agent", "MoschataVPN-Subscription/1.0")
-            }
-            val code = conn.responseCode
+            var (code, body) = fetchRaw(trimmed)
             if (code !in 200..299) {
-                conn.disconnect()
                 return@withContext Result.failure(IllegalStateException("HTTP $code"))
             }
-            val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-            conn.disconnect()
+            val looksLikeHtml = body.trimStart().startsWith("<!DOCTYPE", ignoreCase = true) ||
+                body.trimStart().startsWith("<html", ignoreCase = true)
+            if (looksLikeHtml && !trimmed.contains("format=json", ignoreCase = true)) {
+                val sep = if (trimmed.contains("?")) "&" else "?"
+                val retry = fetchRaw("${trimmed}${sep}format=json")
+                if (retry.first in 200..299 && retry.second.isNotBlank()) {
+                    body = retry.second
+                }
+            }
             val parsed = parsePayload(body)
                 ?: return@withContext Result.failure(IllegalArgumentException("Неверный формат подписки"))
             if (parsed.profiles.isEmpty()) {
@@ -177,7 +195,7 @@ object SubscriptionImport {
                 break
             }
         }
-        if (endpoint.isBlank()) endpoint = "48.102.173.96:585"
+        if (endpoint.isBlank()) endpoint = "144.31.203.169:585"
 
         val serverName = when {
             name.isNotBlank() && !name.contains("WireGuard", ignoreCase = true) && !name.contains("VPN", ignoreCase = true) -> "$name (WireGuard)"

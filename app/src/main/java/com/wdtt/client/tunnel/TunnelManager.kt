@@ -810,7 +810,8 @@ object TunnelManager {
      * stopService), так что runBlocking здесь не создаёт заметной задержки.
      */
     private fun stopRawTunIfNeeded() {
-        if (currentParams?.isRawTunMode != true) return
+        val params = currentParams ?: return
+        if (!params.isRawTunMode && !params.isAmneziaWgDirect) return
         val ctx = lastContext?.get() ?: return
         runBlocking { runCatching { RawTunEngine.stop(ctx) } }
     }
@@ -1346,6 +1347,9 @@ object TunnelManager {
                                             stats.value = waitHint
                                             notificationStats.value = waitHint
                                         }
+                                        if (rawParams?.isAmneziaWgDirect == true) {
+                                            triggerAmneziaHandshakeProbe()
+                                        }
                                     } catch (e: Exception) {
                                         failConnectionPipeline(ConnectionStep.RAW)
                                         val msg = "Ошибка запуска VPN-интерфейса: ${e.readableMessage()}"
@@ -1710,7 +1714,7 @@ object TunnelManager {
                     preservedWireGuardConfig = null
                     withContext(Dispatchers.IO) {
                         ensureTransportStopped(params.port)
-                        if (params.isRawTunMode) {
+                        if (params.isRawTunMode || params.isAmneziaWgDirect) {
                             if (preserveVpn) {
                                 RawTunEngine.prepareForTransportRestart()
                             } else {
@@ -1737,7 +1741,7 @@ object TunnelManager {
                     start(context, params, isSwitching = true)
                     startJob?.join()
                     if (currentParams == null || process == null) return@withLock
-                    if (params.isRawTunMode) {
+                    if (params.isRawTunMode || params.isAmneziaWgDirect) {
                         awaitRawTunReady()
                     } else if (!params.isSocksMode) {
                         awaitWireGuardReady()
@@ -1801,6 +1805,29 @@ object TunnelManager {
             delay(100)
         }
         error("WireGuard VPN не поднялся за ${timeoutMs / 1000} с")
+    }
+
+    /**
+     * Сразу после поднятия TUN для AmneziaWG Android может ещё не слать трафик
+     * в туннель (особенно при старте из шторки), и первый handshake откладывается
+     * до случайного фонового пакета. Короткий 1-байтный UDP-пакет на 1.1.1.1:53
+     * будит радиомодем и принудительно запускает handshake с первого раза.
+     */
+    private fun triggerAmneziaHandshakeProbe() {
+        scope.launch(Dispatchers.IO) {
+            val delays = longArrayOf(250L, 1_100L)
+            for (waitMs in delays) {
+                delay(waitMs)
+                if (running.value || !isConnecting.value) return@launch
+                runCatching {
+                    DatagramSocket().use { sock ->
+                        val payload = byteArrayOf(0)
+                        val addr = InetSocketAddress("1.1.1.1", 53)
+                        sock.send(java.net.DatagramPacket(payload, payload.size, addr))
+                    }
+                }
+            }
+        }
     }
 
     // Убивает процесс без изменения running
@@ -1952,7 +1979,7 @@ object TunnelManager {
         currentParams = null
         stopJob = scope.launch(Dispatchers.IO) {
             runCatching { stopGoProcessGracefully() }
-            if (paramsSnapshot?.isRawTunMode == true) {
+            if (paramsSnapshot?.isRawTunMode == true || paramsSnapshot?.isAmneziaWgDirect == true) {
                 val ctx = lastContext?.get()
                 if (ctx != null) {
                     runCatching { RawTunEngine.stop(ctx) }

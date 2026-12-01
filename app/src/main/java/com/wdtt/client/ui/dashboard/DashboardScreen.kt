@@ -108,11 +108,11 @@ fun DashboardScreen(
     val profiles by profilesStore.profiles.collectAsStateWithLifecycle(initialValue = emptyList())
     val subscriptions by profilesStore.subscriptions.collectAsStateWithLifecycle(initialValue = emptyList())
     val developerModeEnabled by settingsStore.developerModeEnabled.collectAsStateWithLifecycle(initialValue = false)
-    val devAllowBypassOnFreeNet by settingsStore.devAllowBypassOnFreeNet.collectAsStateWithLifecycle(initialValue = false)
-    val devOverrideFreeNet = developerModeEnabled && devAllowBypassOnFreeNet
+    val bypassDisclaimerDismissed by settingsStore.bypassDisclaimerDismissed.collectAsStateWithLifecycle(initialValue = false)
     val whitelistReport by WhiteListDetectorManager.report.collectAsStateWithLifecycle()
     val whitelistChecking by WhiteListDetectorManager.isChecking.collectAsStateWithLifecycle()
-    val isBypassBlockedByFreeInternet = WhiteListDetectorManager.isBypassBlockedByFreeInternet(whitelistReport, devOverrideFreeNet)
+    val isFreeInternet = WhiteListDetectorManager.isFreeInternetDetected(whitelistReport)
+    val isBypassBlockedByFreeInternet = false
 
     val activeProfile = remember(profiles, currentProfileId) { profiles.find { it.id == currentProfileId } }
 
@@ -156,6 +156,8 @@ fun DashboardScreen(
     var showProfilesSheet by rememberSaveable { mutableStateOf(false) }
     var showSettingsSheet by rememberSaveable { mutableStateOf(false) }
     var showWhiteListDetails by rememberSaveable { mutableStateOf(false) }
+    var showBypassDisclaimerDialog by rememberSaveable { mutableStateOf(false) }
+    var pendingBypassConnect by rememberSaveable { mutableStateOf(false) }
     var unbindTargetProfile by remember { mutableStateOf<ConnectionProfile?>(null) }
     var unbindBusy by remember { mutableStateOf(false) }
     var dismissedError by remember(lastFatalError) { mutableStateOf(false) }
@@ -172,21 +174,6 @@ fun DashboardScreen(
     LaunchedEffect(tunnelRunning, tunnelConnecting) {
         if (!tunnelRunning && !tunnelConnecting) {
             WhiteListDetectorManager.runCheckIfUnchecked(context)
-        }
-    }
-    LaunchedEffect(isBypassBlockedByFreeInternet, selectedMode, tunnelRunning, tunnelConnecting, wgProfiles) {
-        if (isBypassBlockedByFreeInternet &&
-            selectedMode == DashboardVpnMode.BYPASS &&
-            !tunnelRunning &&
-            !tunnelConnecting &&
-            wgProfiles.isNotEmpty()
-        ) {
-            profilesStore.applyProfile(context, wgProfiles.first().id)
-            Toast.makeText(
-                context,
-                "Интернет свободен — автоматически выбран Обычный VPN",
-                Toast.LENGTH_SHORT
-            ).show()
         }
     }
     LaunchedEffect(tunnelRunning) {
@@ -217,8 +204,31 @@ fun DashboardScreen(
         (1..(hashCount * 3)).map { it * 9 }
     }
 
+    fun applyModeSwitch(targetMode: DashboardVpnMode, alsoStart: Boolean = false) {
+        val candidates = if (targetMode == DashboardVpnMode.REGULAR) wgProfiles else bypassProfiles
+        val chosen = candidates.firstOrNull() ?: return
+        val wasRunning = tunnelRunning || tunnelConnecting
+        scope.launch {
+            if (wasRunning) {
+                TunnelControl.stop(context.applicationContext)
+                delay(450)
+            }
+            profilesStore.applyProfile(context, chosen.id)
+            if (wasRunning || alsoStart) {
+                TunnelControl.startFromSavedSettings(context.applicationContext)
+                if (wasRunning) {
+                    Toast.makeText(
+                        context,
+                        "Переподключение: ${if (targetMode == DashboardVpnMode.REGULAR) "Обычный VPN" else "Обход БС"}",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            }
+        }
+    }
+
     fun switchMode(targetMode: DashboardVpnMode) {
-        if (targetMode == selectedMode && activeProfile != null && !(targetMode == DashboardVpnMode.BYPASS && isBypassBlockedByFreeInternet)) return
+        if (targetMode == selectedMode && activeProfile != null) return
         if (targetMode == DashboardVpnMode.YANDEX) {
             Toast.makeText(
                 context,
@@ -228,8 +238,7 @@ fun DashboardScreen(
             return
         }
         val candidates = if (targetMode == DashboardVpnMode.REGULAR) wgProfiles else bypassProfiles
-        val chosen = candidates.firstOrNull()
-        if (chosen == null) {
+        if (candidates.isEmpty()) {
             val msg = if (targetMode == DashboardVpnMode.REGULAR) {
                 "В вашей подписке нет профиля Обычного VPN"
             } else {
@@ -239,45 +248,12 @@ fun DashboardScreen(
             showProfilesSheet = true
             return
         }
-        val wasRunning = tunnelRunning || tunnelConnecting
-        scope.launch {
-            if (targetMode == DashboardVpnMode.BYPASS) {
-                if (isBypassBlockedByFreeInternet) {
-                    Toast.makeText(
-                        context,
-                        "Интернет свободен — «Обход БС» отключён. Используйте Обычный VPN.",
-                        Toast.LENGTH_LONG
-                    ).show()
-                    return@launch
-                }
-                val rep = WhiteListDetectorManager.report.value
-                if (!devOverrideFreeNet && (rep == null || rep.viaVpn)) {
-                    Toast.makeText(context, "Проверка сети на Белый Список…", Toast.LENGTH_SHORT).show()
-                    val gate = WhiteListDetectorManager.verifyCanStartBypass(context)
-                    if (!gate.allowed) {
-                        Toast.makeText(
-                            context,
-                            gate.message ?: "Интернет свободен — «Обход БС» отключён.",
-                            Toast.LENGTH_LONG
-                        ).show()
-                        return@launch
-                    }
-                }
-            }
-            if (wasRunning) {
-                TunnelControl.stop(context.applicationContext)
-                delay(450)
-            }
-            profilesStore.applyProfile(context, chosen.id)
-            if (wasRunning) {
-                TunnelControl.startFromSavedSettings(context.applicationContext)
-                Toast.makeText(
-                    context,
-                    "Переподключение: ${if (targetMode == DashboardVpnMode.REGULAR) "Обычный VPN" else "Обход БС"}",
-                    Toast.LENGTH_SHORT
-                ).show()
-            }
+        if (targetMode == DashboardVpnMode.BYPASS && !bypassDisclaimerDismissed) {
+            pendingBypassConnect = false
+            showBypassDisclaimerDialog = true
+            return
         }
+        applyModeSwitch(targetMode)
     }
 
     if (currentOverlayScreen == "exceptions") {
@@ -483,6 +459,14 @@ fun DashboardScreen(
                         if (!hasActiveServer && !tunnelRunning && !tunnelConnecting) {
                             Toast.makeText(context, "Сначала добавьте подписку", Toast.LENGTH_SHORT).show()
                             showProfilesSheet = true
+                        } else if (
+                            !tunnelRunning &&
+                            !tunnelConnecting &&
+                            selectedMode == DashboardVpnMode.BYPASS &&
+                            !bypassDisclaimerDismissed
+                        ) {
+                            pendingBypassConnect = true
+                            showBypassDisclaimerDialog = true
                         } else {
                             onToggleConnection()
                         }
@@ -678,13 +662,10 @@ fun DashboardScreen(
                             title = "Обход БС",
                             subtitle = when {
                                 bypassProfiles.isEmpty() -> "Недоступен"
-                                isBypassBlockedByFreeInternet -> "Свободна 🔒"
-                                devOverrideFreeNet && whitelistReport?.viaVpn != true &&
-                                    whitelistReport?.state == com.wdtt.client.detector.WhiteListDetector.NetworkState.FULL_INTERNET -> "VK TURN (DEV)"
                                 else -> "VK TURN"
                             },
                             selected = selectedMode == DashboardVpnMode.BYPASS,
-                            available = bypassProfiles.isNotEmpty() && !isBypassBlockedByFreeInternet,
+                            available = bypassProfiles.isNotEmpty(),
                             accentColor = Color(0xFF9D4EDD),
                             onClick = { switchMode(DashboardVpnMode.BYPASS) }
                         )
@@ -810,10 +791,10 @@ fun DashboardScreen(
                                     modifier = Modifier.padding(14.dp),
                                     verticalArrangement = Arrangement.spacedBy(12.dp)
                                 ) {
-                                    if (isBypassBlockedByFreeInternet) {
+                                    if (isFreeInternet && wgProfiles.isNotEmpty()) {
                                         Surface(
                                             shape = RoundedCornerShape(12.dp),
-                                            color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.65f),
+                                            color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f),
                                             modifier = Modifier.fillMaxWidth()
                                         ) {
                                             Row(
@@ -822,18 +803,17 @@ fun DashboardScreen(
                                                 horizontalArrangement = Arrangement.SpaceBetween
                                             ) {
                                                 Text(
-                                                    text = "🔒 Обход БС заблокирован: интернет свободен",
+                                                    text = "💡 Сеть свободна — для скорости подойдёт Обычный VPN",
                                                     style = MaterialTheme.typography.labelMedium,
-                                                    color = MaterialTheme.colorScheme.onErrorContainer,
+                                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
                                                     modifier = Modifier.weight(1f)
                                                 )
                                                 TextButton(
-                                                    onClick = { WhiteListDetectorManager.runCheck(viaVpn = false) },
-                                                    enabled = !whitelistChecking,
+                                                    onClick = { switchMode(DashboardVpnMode.REGULAR) },
                                                     contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
                                                     modifier = Modifier.height(28.dp)
                                                 ) {
-                                                    Text("Тест БС", fontSize = 11.sp)
+                                                    Text("Обычный", fontSize = 11.sp)
                                                 }
                                             }
                                         }
@@ -1111,6 +1091,58 @@ fun DashboardScreen(
     if (showWhiteListDetails) {
         WhiteListDetailsSheet(
             onDismiss = { showWhiteListDetails = false }
+        )
+    }
+
+    if (showBypassDisclaimerDialog) {
+        AlertDialog(
+            onDismissRequest = { showBypassDisclaimerDialog = false },
+            title = { Text("⚡ Что такое Обход БС", fontWeight = FontWeight.Bold) },
+            text = {
+                Text(
+                    "Этот режим работает через звонки VK и спасает в ситуациях, когда мобильный оператор включает жёсткие ограничения (белые списки) или обычный VPN не подключается.\n\n" +
+                    "В обычной сети рекомендуем «Обычный VPN» — он быстрее и экономичнее для батареи."
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showBypassDisclaimerDialog = false
+                        val startAfter = pendingBypassConnect
+                        pendingBypassConnect = false
+                        scope.launch {
+                            settingsStore.saveBypassDisclaimerDismissed(true)
+                        }
+                        applyModeSwitch(DashboardVpnMode.BYPASS, alsoStart = startAfter)
+                    }
+                ) {
+                    Text("Не показывать")
+                }
+            },
+            dismissButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    if (wgProfiles.isNotEmpty()) {
+                        TextButton(
+                            onClick = {
+                                showBypassDisclaimerDialog = false
+                                pendingBypassConnect = false
+                            }
+                        ) {
+                            Text("Отмена")
+                        }
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            showBypassDisclaimerDialog = false
+                            val startAfter = pendingBypassConnect
+                            pendingBypassConnect = false
+                            applyModeSwitch(DashboardVpnMode.BYPASS, alsoStart = startAfter)
+                        }
+                    ) {
+                        Text("Понятно")
+                    }
+                }
+            }
         )
     }
 

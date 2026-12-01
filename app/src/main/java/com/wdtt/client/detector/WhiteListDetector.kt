@@ -352,14 +352,19 @@ object WhiteListDetectorManager {
         }
     }
 
+    fun isFreeInternetDetected(currentReport: DetectionReport? = _report.value): Boolean {
+        return currentReport != null &&
+            !currentReport.viaVpn &&
+            currentReport.state == WhiteListDetector.NetworkState.FULL_INTERNET
+    }
+
     fun isBypassBlockedByFreeInternet(
         currentReport: DetectionReport? = _report.value,
         devAllowBypassOnFreeNet: Boolean = false
     ): Boolean {
-        if (devAllowBypassOnFreeNet) return false
-        return currentReport != null &&
-            !currentReport.viaVpn &&
-            currentReport.state == WhiteListDetector.NetworkState.FULL_INTERNET
+        // Пользователь может вручную использовать Обход БС в любой момент
+        // (например, при блокировке IP обычного VPN). Жёсткий запрет снят.
+        return false
     }
 
     fun invalidateIfStaleForSuspectedBypass() {
@@ -384,54 +389,29 @@ object WhiteListDetectorManager {
     }
 
     /**
-     * Проверяет перед запуском «Обхода БС», разрешён ли он на текущей сети.
-     * Если свежий не-VPN тест уже показал свободный интернет — блокирует обход.
-     * Если теста ещё не было — выполняет быстрый замер текущей сети.
+     * Проверяет готовность запуска Обхода БС (без блокировки по состоянию сети).
      */
     suspend fun verifyCanStartBypass(context: Context): BypassGateResult {
         ensureNetworkTracked(context)
-        val store = SettingsStore(context.applicationContext)
-        val devOverride = runCatching {
-            store.developerModeEnabled.first() && store.devAllowBypassOnFreeNet.first()
-        }.getOrDefault(false)
-        if (devOverride) {
-            return BypassGateResult(allowed = true, state = _report.value?.state)
-        }
-        val existing = _report.value
-        if (existing != null && !existing.viaVpn) {
-            return evaluateGate(existing, devAllowBypassOnFreeNet = false)
-        }
-        val fresh = executeDetailedCheck(viaVpn = false)
-        return evaluateGate(fresh, devAllowBypassOnFreeNet = false)
+        return BypassGateResult(allowed = true, state = _report.value?.state)
     }
 
     suspend fun canStartSavedTunnel(context: Context): BypassGateResult {
         val store = SettingsStore(context.applicationContext)
         val activeProto = store.activeProtocolType.first()
-        val wgConfig = store.wireguardConfig.first()
-        if (activeProto == ConnectionProfile.PROTOCOL_WIREGUARD && wgConfig.isNotBlank()) {
-            return BypassGateResult(allowed = true)
-        }
         if (activeProto == ConnectionProfile.PROTOCOL_YANDEX_DOCS) {
             return BypassGateResult(
                 allowed = false,
                 message = "Режим Яндекс.Документы (OpenFlux) в разработке. Выберите Обычный VPN или Обход БС."
             )
         }
-        return verifyCanStartBypass(context)
+        return BypassGateResult(allowed = true, state = _report.value?.state)
     }
 
     internal fun evaluateGate(
         report: DetectionReport,
         devAllowBypassOnFreeNet: Boolean = false
     ): BypassGateResult {
-        if (isBypassBlockedByFreeInternet(report, devAllowBypassOnFreeNet)) {
-            return BypassGateResult(
-                allowed = false,
-                state = report.state,
-                message = "Интернет свободен — «Обход БС» отключён, чтобы не тратить лимиты звонков VK. Используйте Обычный VPN."
-            )
-        }
         return BypassGateResult(allowed = true, state = report.state)
     }
 

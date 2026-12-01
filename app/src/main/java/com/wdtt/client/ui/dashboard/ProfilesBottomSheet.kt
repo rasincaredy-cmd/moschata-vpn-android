@@ -51,11 +51,6 @@ fun ProfilesBottomSheet(
     val subscriptions by profilesStore.subscriptions.collectAsStateWithLifecycle(initialValue = emptyList())
     val currentProfileId by settingsStore.currentProfileId.collectAsStateWithLifecycle(initialValue = "")
     val yandexDocsEnabled by settingsStore.yandexDocsEnabled.collectAsStateWithLifecycle(initialValue = false)
-    val developerModeEnabled by settingsStore.developerModeEnabled.collectAsStateWithLifecycle(initialValue = false)
-    val devAllowBypassOnFreeNet by settingsStore.devAllowBypassOnFreeNet.collectAsStateWithLifecycle(initialValue = false)
-    val devOverrideFreeNet = developerModeEnabled && devAllowBypassOnFreeNet
-    val whitelistReport by WhiteListDetectorManager.report.collectAsStateWithLifecycle()
-    val isBypassBlocked = WhiteListDetectorManager.isBypassBlockedByFreeInternet(whitelistReport, devOverrideFreeNet)
 
     var showAddDialog by remember { mutableStateOf(false) }
     var subscriptionUrlInput by remember { mutableStateOf("") }
@@ -91,15 +86,6 @@ fun ProfilesBottomSheet(
             Toast.makeText(
                 context,
                 "Обход через Яндекс.Документы (OpenFlux) находится в разработке",
-                Toast.LENGTH_LONG
-            ).show()
-            return
-        }
-        val isBypassProfile = !target.isWireGuard && !isYd
-        if (isBypassProfile && isBypassBlocked) {
-            Toast.makeText(
-                context,
-                "Интернет свободен — «Обход БС» отключён. Выберите Обычный VPN.",
                 Toast.LENGTH_LONG
             ).show()
             return
@@ -281,7 +267,6 @@ fun ProfilesBottomSheet(
                         val isYd = profile.isYandexDocs || profile.protocolType == ConnectionProfile.PROTOCOL_YANDEX_DOCS
                         val isBypass = (profile.vkHashes.isNotBlank() || profile.peer.contains(":5600")) && !isYd && !isWg
                         val isPc = profile.isPcDevice
-                        val bypassLocked = isBypass && isBypassBlocked
 
                         Surface(
                             shape = RoundedCornerShape(16.dp),
@@ -294,10 +279,9 @@ fun ProfilesBottomSheet(
                             ),
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .alpha(if (bypassLocked) 0.55f else 1f)
                                 .clip(RoundedCornerShape(16.dp))
                                 .clickable {
-                                    if (isPc && !isSelected && !isYd && !bypassLocked) {
+                                    if (isPc && !isSelected && !isYd) {
                                         pcConfirmProfile = profile
                                     } else {
                                         selectProfile(profile)
@@ -319,7 +303,10 @@ fun ProfilesBottomSheet(
                                             isYd -> "📄"
                                             isWg -> "🇳🇱"
                                             isPc -> "💻"
-                                            profile.name.contains("Нидерланд", ignoreCase = true) || profile.peer.contains("48.102") || profile.peer.contains("13.143") -> "🇳🇱"
+                                            profile.name.contains("Нидерланд", ignoreCase = true) ||
+                                                profile.peer.contains("144.31") ||
+                                                profile.peer.contains("48.102") ||
+                                                profile.peer.contains("13.143") -> "🇳🇱"
                                             else -> "🌐"
                                         },
                                         style = MaterialTheme.typography.headlineSmall

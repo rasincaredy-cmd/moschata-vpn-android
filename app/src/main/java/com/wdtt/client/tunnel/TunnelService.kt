@@ -72,6 +72,9 @@ class TunnelService : Service() {
 
         when (intent.action) {
             "START", "START_FORCED", "START_SAVED" -> {
+                if (!TunnelManager.running.value) {
+                    TunnelManager.beginConnecting("Подключение…")
+                }
                 val notification = createNotification("Запуск...")
                 startPersistentForeground(notification)
 
