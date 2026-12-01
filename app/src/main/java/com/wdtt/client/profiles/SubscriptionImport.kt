@@ -195,7 +195,7 @@ object SubscriptionImport {
                 break
             }
         }
-        if (endpoint.isBlank()) endpoint = "144.31.203.169:585"
+        if (endpoint.isBlank()) endpoint = "144.31.203.169:443"
 
         val serverName = when {
             name.isNotBlank() && !name.contains("WireGuard", ignoreCase = true) && !name.contains("VPN", ignoreCase = true) -> "$name (WireGuard)"

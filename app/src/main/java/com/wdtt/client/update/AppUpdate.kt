@@ -15,6 +15,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.currentCoroutineContext
 import android.content.Context
 import android.content.Intent
+import android.os.Build
 import androidx.core.content.FileProvider
 
 const val UPDATE_CHECK_NEVER = -1
@@ -29,6 +30,7 @@ private const val GITHUB_RELEASE_BY_TAG_URL_PREFIX = "https://api.github.com/rep
 private const val GITHUB_TAGS_URL = "https://api.github.com/repos/rasincaredy-cmd/moschata-vpn-android/tags?per_page=100"
 private const val GITHUB_TAG_TREE_URL_PREFIX = "https://github.com/rasincaredy-cmd/moschata-vpn-android/tree/"
 private const val GITHUB_EXPANDED_ASSETS_URL_PREFIX = "https://github.com/rasincaredy-cmd/moschata-vpn-android/releases/expanded_assets/"
+private const val S3_LATEST_MANIFEST_URL = "https://storage.yandexcloud.net/moschata/app/latest.json"
 private const val GITHUB_API_RATE_LIMIT_FALLBACK_MS = 30L * 60L * 1000L
 private val VERSION_NUMBER_REGEX = Regex("\\d+(?:\\.\\d+)*")
 
@@ -58,26 +60,37 @@ suspend fun fetchLatestReleaseInfo(
     localVersion: String? = null,
     includePrerelease: Boolean = false,
 ): AppReleaseInfo? = withContext(Dispatchers.IO) {
-    // Сначала API — там есть assets/.apk. Веб-редирект раньше брался первым и
-    // возвращал версию без downloadUrl → в UI всегда «В браузере».
-    var latestRelease = fetchReleaseFromLatestEndpoint(includePrerelease)
+    // Быстрое РФ-зеркало в Yandex Cloud работает даже при Белом Списке и без лимитов API.
+    val s3Release = fetchReleaseFromS3Mirror(includePrerelease)
+
+    // Параллельно / запасным путём проверяем GitHub (если на нём вышел ещё более свежий релиз).
+    var githubRelease = fetchReleaseFromLatestEndpoint(includePrerelease)
         ?: fetchLatestReleaseFromList(includePrerelease)
         ?: fetchReleaseFromLatestWebRedirect(includePrerelease)
 
-    if (latestRelease != null &&
-        latestRelease.source == RemoteVersionSource.Release &&
-        latestRelease.downloadUrl.isNullOrBlank()
+    if (githubRelease != null &&
+        githubRelease.source == RemoteVersionSource.Release &&
+        githubRelease.downloadUrl.isNullOrBlank()
     ) {
-        latestRelease = enrichReleaseWithAssets(latestRelease) ?: latestRelease
+        githubRelease = enrichReleaseWithAssets(githubRelease) ?: githubRelease
     }
 
     val latestTag = if (includePrerelease) null else fetchLatestTagFromList()
+    val bestGithub = when {
+        githubRelease == null -> latestTag
+        latestTag == null -> githubRelease
+        isNewerVersion(githubRelease.versionTag, latestTag.versionTag, includePrerelease) -> latestTag
+        else -> githubRelease
+    }
 
     when {
-        latestRelease == null -> latestTag
-        latestTag == null -> latestRelease
-        isNewerVersion(latestRelease.versionTag, latestTag.versionTag, includePrerelease) -> latestTag
-        else -> latestRelease
+        s3Release == null -> bestGithub
+        bestGithub == null -> s3Release
+        isNewerVersion(s3Release.versionTag, bestGithub.versionTag, includePrerelease) -> bestGithub
+        // Если версии совпадают (или зеркало свежее), берём скачивание из Yandex S3 — оно работает в БС.
+        else -> s3Release.copy(
+            releaseNotes = s3Release.releaseNotes.ifBlank { bestGithub.releaseNotes }
+        )
     }
 }
 
@@ -231,6 +244,54 @@ private fun fetchReleaseFromLatestWebRedirect(includePrerelease: Boolean): AppRe
     } finally {
         conn?.disconnect()
     }
+}
+
+private fun fetchReleaseFromS3Mirror(includePrerelease: Boolean): AppReleaseInfo? {
+    val response = fetchHttpText(
+        url = S3_LATEST_MANIFEST_URL,
+        sourceLabel = "Yandex S3 Mirror",
+        accept = "application/json",
+        isGitHubApi = false
+    ) ?: return null
+    val json = try {
+        JSONObject(response)
+    } catch (e: Exception) {
+        Log.w(UPDATE_LOG_TAG, "[WARN] Update check: failed to parse S3 mirror manifest", e)
+        return null
+    }
+    val prerelease = json.optBoolean("prerelease", false)
+    if (!includePrerelease && prerelease) return null
+    val versionTag = normalizeVersionTag(json.optString("versionTag", json.optString("tag_name")))
+    if (versionTag.isBlank()) return null
+
+    val releaseUrl = json.optString("releaseUrl", "https://storage.yandexcloud.net/moschata/app/index.html").trim()
+    val assetsObj = json.optJSONObject("assets")
+    val abis = runCatching { Build.SUPPORTED_ABIS.toList() }.getOrElse { emptyList() }
+    var downloadUrl: String? = null
+    if (assetsObj != null) {
+        for (abi in abis) {
+            val candidate = assetsObj.optString(abi).trim()
+            if (candidate.isNotBlank()) {
+                downloadUrl = candidate
+                break
+            }
+        }
+        if (downloadUrl.isNullOrBlank()) {
+            downloadUrl = assetsObj.optString("universal").trim().takeIf { it.isNotBlank() }
+                ?: assetsObj.optString("arm64-v8a").trim().takeIf { it.isNotBlank() }
+        }
+    }
+    if (downloadUrl.isNullOrBlank()) {
+        downloadUrl = json.optString("downloadUrl").trim().takeIf { it.isNotBlank() }
+    }
+    return AppReleaseInfo(
+        versionTag = versionTag,
+        releaseUrl = releaseUrl,
+        source = RemoteVersionSource.Release,
+        downloadUrl = downloadUrl,
+        releaseNotes = json.optString("releaseNotes").trim(),
+        isPrerelease = prerelease,
+    )
 }
 
 private fun fetchGitHubApi(url: String): String? {

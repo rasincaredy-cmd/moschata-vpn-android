@@ -147,7 +147,7 @@ fun WhiteListTestCard(
                     report?.viaVpn == true ->
                         "Замер выполнен через включённый VPN (${report!!.externalProbes.count { it.isSuccess }}/${report!!.externalProbes.size} внешних). Для проверки сети оператора отключите VPN и повторите тест."
                     report?.state == WhiteListDetector.NetworkState.FULL_INTERNET ->
-                        "Внешний интернет открыт (${report!!.externalProbes.count { it.isSuccess }}/${report!!.externalProbes.size} мировых сервисов). Режим «Обход БС» заблокирован — используйте Обычный VPN (AmneziaWG)."
+                        "Внешний интернет открыт (${report!!.externalProbes.count { it.isSuccess }}/${report!!.externalProbes.size} мировых сервисов). Для лучшей скорости используйте Обычный VPN (AmneziaWG)."
                     report?.state == WhiteListDetector.NetworkState.WHITELIST_ONLY ->
                         "Оператор заблокировал внешний интернет! Доступны только ресурсы РФ (${report!!.whitelistProbes.count { it.isSuccess }}/${report!!.whitelistProbes.size}). Рекомендуется включить «Обход БС»."
                     report?.state == WhiteListDetector.NetworkState.NO_INTERNET ->
