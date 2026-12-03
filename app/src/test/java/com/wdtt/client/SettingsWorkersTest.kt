@@ -9,9 +9,10 @@ class SettingsWorkersTest {
     @Test
     fun testWorkerGroupConstants() {
         assertEquals(9, SettingsStore.WORKERS_PER_VK_GROUP)
-        assertEquals(6, SettingsStore.MAX_VK_HASHES)
+        assertEquals(10, SettingsStore.MAX_VK_HASHES)
         assertEquals(162, SettingsStore.MAX_TOTAL_WORKERS)
-        assertEquals(4, SettingsStore.VK_ACCOUNT_MAX_WORKERS)
+        assertEquals(8, SettingsStore.VK_ACCOUNT_DEFAULT_WORKERS_PER_HASH)
+        assertEquals(10, SettingsStore.VK_ACCOUNT_MAX_WORKERS_PER_HASH)
     }
 
     @Test

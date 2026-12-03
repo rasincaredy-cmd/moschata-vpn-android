@@ -106,6 +106,9 @@ fun DashboardScreen(
     val captchaMode by settingsStore.captchaMode.collectAsStateWithLifecycle(initialValue = "auto")
     val captchaSolveMethod by settingsStore.captchaSolveMethod.collectAsStateWithLifecycle(initialValue = "auto")
     val vkAuthMode by settingsStore.vkAuthMode.collectAsStateWithLifecycle(initialValue = "anonymous")
+    val accountPerHash by settingsStore.vkAccountWorkersPerHash.collectAsStateWithLifecycle(
+        initialValue = SettingsStore.VK_ACCOUNT_DEFAULT_WORKERS_PER_HASH
+    )
     var vkAuthBusy by remember { mutableStateOf(false) }
     var vkLoggedIn by remember { mutableStateOf(VkAuthWebViewManager.hasVkSessionCookie()) }
     val turnTransportDefault by settingsStore.turnTransport.collectAsStateWithLifecycle(initialValue = SettingsStore.TURN_TRANSPORT_UDP)
@@ -542,6 +545,35 @@ fun DashboardScreen(
                         }
 
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            if (errText.contains("анонимный", true) || errText.contains("аккаунт VK", true)) {
+                                Button(
+                                    onClick = {
+                                        if (vkAuthBusy) return@Button
+                                        scope.launch {
+                                            vkAuthBusy = true
+                                            try {
+                                                val res = VkAccountSetup.enableAndLogin(context)
+                                                vkLoggedIn = VkAuthWebViewManager.hasVkSessionCookie()
+                                                if (res.isSuccess) {
+                                                    dismissedError = true
+                                                    TunnelManager.lastFatalError.value = null
+                                                    Toast.makeText(context, "Вход в VK выполнен, подключаюсь", Toast.LENGTH_SHORT).show()
+                                                    onToggleConnection()
+                                                } else {
+                                                    Toast.makeText(context, "VK: ${res.exceptionOrNull()?.message ?: "ошибка входа"}", Toast.LENGTH_LONG).show()
+                                                }
+                                            } finally {
+                                                vkAuthBusy = false
+                                            }
+                                        }
+                                    },
+                                    enabled = !vkAuthBusy,
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                    modifier = Modifier.height(34.dp)
+                                ) {
+                                    Text(if (vkAuthBusy) "Ожидание…" else "Войти в VK", fontSize = 12.sp)
+                                }
+                            }
                             if (errText.contains("пароль", true) || errText.contains("mismatch", true)) {
                                 OutlinedButton(
                                     onClick = {
@@ -908,6 +940,12 @@ fun DashboardScreen(
                                     val transportSummary = if (turnTransportDefault == SettingsStore.TURN_TRANSPORT_TCP) "TCP 443" else "UDP"
                                     val vkAccountMode = !vkAuthMode.equals("anonymous", ignoreCase = true)
                                     val vkAuthSummary = if (vkAccountMode) "Аккаунт VK" else "Анонимно"
+                                    val totalAccountWorkers = SettingsStore.accountWorkers(hashCount, accountPerHash)
+                                    val bypassSummary = if (vkAccountMode) {
+                                        "$vkAuthSummary · ${accountPerHash}×$hashCount ($totalAccountWorkers потоков) · $protoSummary ($transportSummary)"
+                                    } else {
+                                        "$vkAuthSummary · $captchaSummary капча · $workersPerHash потоков · $protoSummary ($transportSummary)"
+                                    }
 
                                     Row(
                                         modifier = Modifier
@@ -926,7 +964,7 @@ fun DashboardScreen(
                                                 color = MaterialTheme.colorScheme.onSurface
                                             )
                                             Text(
-                                                text = "$vkAuthSummary · $captchaSummary капча · $workersPerHash потоков · $protoSummary ($transportSummary)",
+                                                text = bypassSummary,
                                                 style = MaterialTheme.typography.labelSmall,
                                                 color = Color(0xFFCE93D8)
                                             )
@@ -1021,84 +1059,135 @@ fun DashboardScreen(
                                                 }
                                             }
 
-                                            // Прохождение капчи VK
-                                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                                Text(
-                                                    text = "Капча VK",
-                                                    style = MaterialTheme.typography.labelMedium,
-                                                    fontWeight = FontWeight.SemiBold,
-                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                                )
-                                                FlowRow(
-                                                    modifier = Modifier.fillMaxWidth(),
-                                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                                                ) {
-                                                    val isAuto = !isManualCaptcha && !isRjsCaptcha
-
-                                                    FilterChip(
-                                                        selected = isAuto,
-                                                        onClick = {
-                                                            scope.launch {
-                                                                settingsStore.saveCaptchaMode("auto")
-                                                                settingsStore.saveCaptchaSolveMethod("auto")
-                                                            }
-                                                        },
-                                                        label = { Text("Авто") }
-                                                    )
-                                                    FilterChip(
-                                                        selected = isManualCaptcha,
-                                                        onClick = {
-                                                            scope.launch {
-                                                                settingsStore.saveCaptchaMode("wv")
-                                                                settingsStore.saveCaptchaSolveMethod("manual")
-                                                            }
-                                                        },
-                                                        label = { Text("Вручную (окно)") }
-                                                    )
-                                                    FilterChip(
-                                                        selected = isRjsCaptcha,
-                                                        onClick = {
-                                                            scope.launch {
-                                                                settingsStore.saveCaptchaMode("rjs")
-                                                            }
-                                                        },
-                                                        label = { Text("Без окна (Go)") }
-                                                    )
-                                                }
-                                            }
-
-                                            // Мощность (число потоков)
-                                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                                Row(
-                                                    modifier = Modifier.fillMaxWidth(),
-                                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                                    verticalAlignment = Alignment.CenterVertically
-                                                ) {
+                                            // Прохождение капчи VK (только для анонимного режима — в аккаунте капча не нужна)
+                                            AnimatedVisibility(visible = !vkAccountMode) {
+                                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                                     Text(
-                                                        text = "Мощность потоков",
+                                                        text = "Капча VK",
                                                         style = MaterialTheme.typography.labelMedium,
                                                         fontWeight = FontWeight.SemiBold,
                                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                                     )
+                                                    FlowRow(
+                                                        modifier = Modifier.fillMaxWidth(),
+                                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                                                    ) {
+                                                        val isAuto = !isManualCaptcha && !isRjsCaptcha
+
+                                                        FilterChip(
+                                                            selected = isAuto,
+                                                            onClick = {
+                                                                scope.launch {
+                                                                    settingsStore.saveCaptchaMode("auto")
+                                                                    settingsStore.saveCaptchaSolveMethod("auto")
+                                                                }
+                                                            },
+                                                            label = { Text("Авто") }
+                                                        )
+                                                        FilterChip(
+                                                            selected = isManualCaptcha,
+                                                            onClick = {
+                                                                scope.launch {
+                                                                    settingsStore.saveCaptchaMode("wv")
+                                                                    settingsStore.saveCaptchaSolveMethod("manual")
+                                                                }
+                                                            },
+                                                            label = { Text("Вручную (окно)") }
+                                                        )
+                                                        FilterChip(
+                                                            selected = isRjsCaptcha,
+                                                            onClick = {
+                                                                scope.launch {
+                                                                    settingsStore.saveCaptchaMode("rjs")
+                                                                }
+                                                            },
+                                                            label = { Text("Без окна (Go)") }
+                                                        )
+                                                    }
+                                                }
+                                            }
+
+                                            // Мощность (в аккаунте: 1..10 на ссылку, анонимно: группы по 9)
+                                            if (vkAccountMode) {
+                                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                                    Row(
+                                                        modifier = Modifier.fillMaxWidth(),
+                                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                                        verticalAlignment = Alignment.CenterVertically
+                                                    ) {
+                                                        Text(
+                                                            text = "Потоков на ссылку",
+                                                            style = MaterialTheme.typography.labelMedium,
+                                                            fontWeight = FontWeight.SemiBold,
+                                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                        )
+                                                        Text(
+                                                            text = "$accountPerHash · всего $totalAccountWorkers",
+                                                            style = MaterialTheme.typography.labelMedium,
+                                                            fontWeight = FontWeight.Bold,
+                                                            color = Color(0xFF9D4EDD)
+                                                        )
+                                                    }
+                                                    FlowRow(
+                                                        modifier = Modifier.fillMaxWidth(),
+                                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                                                    ) {
+                                                        (1..SettingsStore.VK_ACCOUNT_MAX_WORKERS_PER_HASH).forEach { count ->
+                                                            FilterChip(
+                                                                selected = accountPerHash == count,
+                                                                enabled = !tunnelRunning,
+                                                                onClick = { scope.launch { settingsStore.saveVkAccountWorkersPerHash(count) } },
+                                                                label = { Text("$count") }
+                                                            )
+                                                        }
+                                                    }
+                                                    val overDefault = accountPerHash > SettingsStore.VK_ACCOUNT_DEFAULT_WORKERS_PER_HASH
                                                     Text(
-                                                        text = "$workersPerHash потоков",
-                                                        style = MaterialTheme.typography.labelMedium,
-                                                        fontWeight = FontWeight.Bold,
-                                                        color = Color(0xFF9D4EDD)
+                                                        text = if (overDefault) {
+                                                            "Без запаса: лимит VK — 10 на ссылку, рекомендуем ${SettingsStore.VK_ACCOUNT_DEFAULT_WORKERS_PER_HASH}"
+                                                        } else {
+                                                            "Квота VK — 10 на ссылку (рекомендуем ${SettingsStore.VK_ACCOUNT_DEFAULT_WORKERS_PER_HASH})"
+                                                        },
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = if (overDefault) MaterialTheme.colorScheme.tertiary
+                                                        else MaterialTheme.colorScheme.onSurfaceVariant
                                                     )
                                                 }
-                                                FlowRow(
-                                                    modifier = Modifier.fillMaxWidth(),
-                                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                                                ) {
-                                                    workerOptions.forEach { count ->
-                                                        FilterChip(
-                                                            selected = workersPerHash == count,
-                                                            onClick = { scope.launch { settingsStore.saveWorkersPerHash(count) } },
-                                                            label = { Text("$count") }
+                                            } else {
+                                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                                    Row(
+                                                        modifier = Modifier.fillMaxWidth(),
+                                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                                        verticalAlignment = Alignment.CenterVertically
+                                                    ) {
+                                                        Text(
+                                                            text = "Мощность потоков",
+                                                            style = MaterialTheme.typography.labelMedium,
+                                                            fontWeight = FontWeight.SemiBold,
+                                                            color = MaterialTheme.colorScheme.onSurfaceVariant
                                                         )
+                                                        Text(
+                                                            text = "$workersPerHash потоков",
+                                                            style = MaterialTheme.typography.labelMedium,
+                                                            fontWeight = FontWeight.Bold,
+                                                            color = Color(0xFF9D4EDD)
+                                                        )
+                                                    }
+                                                    FlowRow(
+                                                        modifier = Modifier.fillMaxWidth(),
+                                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                                                    ) {
+                                                        workerOptions.forEach { count ->
+                                                            FilterChip(
+                                                                selected = workersPerHash == count,
+                                                                enabled = !tunnelRunning,
+                                                                onClick = { scope.launch { settingsStore.saveWorkersPerHash(count) } },
+                                                                label = { Text("$count") }
+                                                            )
+                                                        }
                                                     }
                                                 }
                                             }

@@ -24,19 +24,58 @@ import kotlinx.coroutines.sync.withLock
 class SettingsStore(context: Context) {
     private val appContext = context.applicationContext
     companion object {
-        /** Макс. потоков при входе через аккаунт VK (лимит TURN relay на звонок). */
-        const val VK_ACCOUNT_MAX_WORKERS = 4
+        /**
+         * Потоков на одну ссылку при входе через аккаунт VK. Квота VK — 10 relay
+         * на ссылку, квоты разных ссылок независимы (замер 02.12.2026).
+         * Рекомендуем 8: 2 relay в запасе, пока VK не отпустил соединения,
+         * брошенные при смене сети. go_client: -account-per-hash.
+         */
+        const val VK_ACCOUNT_DEFAULT_WORKERS_PER_HASH = 8
+        const val VK_ACCOUNT_MAX_WORKERS_PER_HASH = 10
         /** Потоков в одной группе Go-клиента (workersPerGroup). */
         const val WORKERS_PER_VK_GROUP = 9
-        const val MAX_VK_HASHES = 6
+        /** До 10 ссылок: VK даёт 10 relay на ссылку, итого до 100 потоков. */
+        const val MAX_VK_HASHES = 10
         /** Потолок потоков Go-клиента (go_client/main.go, maxWorkers). */
         const val MAX_TOTAL_WORKERS = 162
+
+        /**
+         * Новый список хешей: каждый мёртвый заменяется следующим свежим на
+         * том же месте; если свежих не хватило — мёртвый убирается.
+         */
+        fun replaceHashList(current: String, dead: Collection<String>, fresh: List<String>): String {
+            val deadSet = dead.map { stripVkUrlStatic(it.trim()) }.toSet()
+            val queue = ArrayDeque(fresh.map { stripVkUrlStatic(it.trim()) }.filter { it.isNotBlank() })
+            val parts = current.split(Regex("[,\\s\\n]+")).map { stripVkUrlStatic(it.trim()) }.filter { it.isNotBlank() }
+            if (parts.none { it in deadSet }) return current
+            return parts.mapNotNull { h -> if (h in deadSet) queue.removeFirstOrNull() else h }
+                .distinct()
+                .joinToString(",")
+        }
 
         /** Макс. потоков: 27 на каждый хеш (1→27, 2→54 … 6→162). */
         fun maxAnonymousWorkers(hashCount: Int): Int {
             val n = hashCount.coerceIn(1, MAX_VK_HASHES)
             return (n * WORKERS_PER_VK_GROUP * 3).coerceAtMost(MAX_TOTAL_WORKERS)
         }
+
+        fun clampAccountWorkersPerHash(value: Int): Int =
+            if (value <= 0) VK_ACCOUNT_DEFAULT_WORKERS_PER_HASH
+            else value.coerceAtMost(VK_ACCOUNT_MAX_WORKERS_PER_HASH)
+
+        /** Всего потоков при входе через аккаунт VK: [perHash] на каждый хеш. */
+        fun accountWorkers(hashCount: Int, perHash: Int): Int =
+            hashCount.coerceIn(1, MAX_VK_HASHES) * clampAccountWorkersPerHash(perHash)
+
+        /** Потолок в режиме аккаунта: 10 на каждый хеш (1→10 … 10→100). */
+        fun maxAccountWorkers(hashCount: Int): Int =
+            accountWorkers(hashCount, VK_ACCOUNT_MAX_WORKERS_PER_HASH)
+
+        fun maxWorkers(accountMode: Boolean, hashCount: Int): Int =
+            if (accountMode) maxAccountWorkers(hashCount) else maxAnonymousWorkers(hashCount)
+
+        fun minWorkers(accountMode: Boolean): Int =
+            if (accountMode) 1 else WORKERS_PER_VK_GROUP
 
         private val Context.dataStore by preferencesDataStore("settings")
         private val PEER = stringPreferencesKey("peer")
@@ -97,6 +136,7 @@ class SettingsStore(context: Context) {
         private val CAPTCHA_WBV_SOLVE_METHOD = stringPreferencesKey("captcha_wbv_solve_method") // "manual" or "auto"
 
         private val VK_AUTH_MODE = stringPreferencesKey("vk_auth_mode") // "account" or "anonymous"
+        private val VK_ACCOUNT_WORKERS_PER_HASH = intPreferencesKey("vk_account_workers_per_hash")
         private val VK_ANON_PATH = stringPreferencesKey("vk_anon_path") // "vkcalls" or "legacy"
         private val GO_DNS_PRESET = stringPreferencesKey("go_dns_preset") // yandex/cloudflare/google/custom
         private val GO_DNS_CUSTOM = stringPreferencesKey("go_dns_custom")
@@ -416,6 +456,9 @@ class SettingsStore(context: Context) {
     val captchaMode: Flow<String> = dataStore.data.map { it[CAPTCHA_MODE] ?: "auto" }
     val captchaSolveMethod: Flow<String> = dataStore.data.map { it[CAPTCHA_SOLVE_METHOD] ?: "auto" }
     val vkAuthMode: Flow<String> = dataStore.data.map { it[VK_AUTH_MODE] ?: "anonymous" }
+    val vkAccountWorkersPerHash: Flow<Int> = dataStore.data.map {
+        clampAccountWorkersPerHash(it[VK_ACCOUNT_WORKERS_PER_HASH] ?: 0)
+    }
     val vkAnonPath: Flow<String> = dataStore.data.map { it[VK_ANON_PATH] ?: "vkcalls" }
     val goDnsPreset: Flow<String> = dataStore.data.map { normalizeGoDnsPreset(it[GO_DNS_PRESET]) }
     val goDnsCustom: Flow<String> = dataStore.data.map { it[GO_DNS_CUSTOM] ?: "" }
@@ -803,6 +846,27 @@ class SettingsStore(context: Context) {
         val normalized = if (mode.equals("anonymous", ignoreCase = true)) "anonymous" else "account"
         dataStore.edit { prefs ->
             prefs[VK_AUTH_MODE] = normalized
+        }
+    }
+
+    suspend fun saveVkAccountWorkersPerHash(workers: Int) {
+        dataStore.edit { prefs ->
+            prefs[VK_ACCOUNT_WORKERS_PER_HASH] = clampAccountWorkersPerHash(workers)
+        }
+    }
+
+    /** Заменяет завершившиеся звонки новыми в текущих и глобальных хешах. */
+    suspend fun replaceVkHashes(dead: Collection<String>, fresh: List<String>) {
+        if (dead.isEmpty()) return
+        dataStore.edit { prefs ->
+            prefs[VK_HASHES]?.let { cur ->
+                val updated = replaceHashList(cur, dead, fresh)
+                if (updated != cur) prefs[VK_HASHES] = updated
+            }
+            prefs[GLOBAL_VK_HASHES]?.let { cur ->
+                val updated = replaceHashList(cur, dead, fresh)
+                if (updated != cur) prefs[GLOBAL_VK_HASHES] = updated
+            }
         }
     }
 
