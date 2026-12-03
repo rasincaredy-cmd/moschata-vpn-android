@@ -614,7 +614,7 @@ object VkAuthWebViewManager {
 
                         override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                             val url = request?.url?.toString().orEmpty()
-                            return url.startsWith("intent://") || url.startsWith("vk://")
+                            return isExternalAppScheme(url)
                         }
 
                         override fun onReceivedSslError(
@@ -770,6 +770,16 @@ object VkAuthWebViewManager {
         if (intent != null && activeActivity == null) {
             context.startActivity(intent)
         }
+    }
+
+    fun isExternalAppScheme(url: String): Boolean {
+        val lower = url.lowercase()
+        return lower.startsWith("intent://") ||
+            lower.startsWith("vk://") ||
+            lower.startsWith("vkauth://") ||
+            lower.startsWith("vkmobile://") ||
+            lower.startsWith("vkoauth://") ||
+            lower.startsWith("vkid://")
     }
 
     fun hasVkSessionCookie(): Boolean = vkRemixSid().isNotBlank()
@@ -1182,10 +1192,10 @@ class VkAuthActivity : ComponentActivity() {
             }
         }
         val statusText = when (screenMode) {
-            VkAuthScreenMode.LOGIN -> "Войдите в аккаунт VK"
+            VkAuthScreenMode.LOGIN -> "Войдите по номеру/почте и паролю\n(вход через приложение VK здесь не поддерживается)"
             VkAuthScreenMode.TOKEN -> "Получаем доступ VK API…"
             VkAuthScreenMode.JOIN_CALL -> when {
-                awaitingLoginBeforeJoin -> "Сначала войдите в аккаунт VK"
+                awaitingLoginBeforeJoin -> "Сначала войдите по номеру/почте и паролю"
                 else -> "Подтверждаем вход в звонок…"
             }
         }
@@ -1319,7 +1329,12 @@ class VkAuthActivity : ComponentActivity() {
 
                                             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                                                 val url = request?.url?.toString().orEmpty()
-                                                if (url.startsWith("intent://") || url.startsWith("vk://")) {
+                                                if (VkAuthWebViewManager.isExternalAppScheme(url)) {
+                                                    android.widget.Toast.makeText(
+                                                        this@VkAuthActivity,
+                                                        "Вход через приложение VK не работает — войдите по паролю или SMS",
+                                                        android.widget.Toast.LENGTH_LONG
+                                                    ).show()
                                                     return true
                                                 }
                                                 if (screenMode == VkAuthScreenMode.TOKEN) {
