@@ -69,3 +69,49 @@ func TestParseAwgIpcMetrics(t *testing.T) {
 		t.Fatalf("unexpected metrics: %+v", m)
 	}
 }
+
+func TestParseWgQuick_Awg31ParamsAndIpc(t *testing.T) {
+	priv := base64.StdEncoding.EncodeToString(make([]byte, 32))
+	pub := base64.StdEncoding.EncodeToString(make([]byte, 32))
+	hpkBytes := make([]byte, 32)
+	for i := range hpkBytes {
+		hpkBytes[i] = byte(i + 1)
+	}
+	hpk := base64.StdEncoding.EncodeToString(hpkBytes)
+
+	conf := strings.Join([]string{
+		"[Interface]",
+		"PrivateKey = " + priv,
+		"Address = 10.8.0.2/32",
+		"S3 = 16",
+		"S4 = 16",
+		"I1 = <b 0xc00000000108><r 128>",
+		"HeaderProtectionKey = " + hpk,
+		"ContentPaddingAddition = 16-64",
+		"RandomTrailers = on",
+		"DisableCookies = off",
+		"",
+		"[Peer]",
+		"PublicKey = " + pub,
+		"Endpoint = 201.58.186.66:443",
+	}, "\n")
+
+	cfg, err := parseWgQuick(conf)
+	if err != nil {
+		t.Fatalf("parseWgQuick failed: %v", err)
+	}
+	ipc := cfg.ipcRequest()
+	for _, want := range []string{
+		"s3=16\n",
+		"s4=16\n",
+		"i1=<b 0xc00000000108><r 128>\n",
+		"header_protection_key=0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20\n",
+		"content_padding_addition=16-64\n",
+		"random_trailers=true\n",
+		"disable_cookies=false\n",
+	} {
+		if !strings.Contains(ipc, want) {
+			t.Fatalf("ipcRequest missing %q\ngot:\n%s", want, ipc)
+		}
+	}
+}

@@ -27,10 +27,25 @@ type wgQuickConfig struct {
 	keepalive     uint16
 
 	// AmneziaWG obfuscation params (optional)
-	jc, jmin, jmax string
-	s1, s2, s3, s4 string
-	h1, h2, h3, h4 string
-	i1, i2, i3, i4, i5 string
+	jc, jmin, jmax           string
+	s1, s2, s3, s4           string
+	h1, h2, h3, h4           string
+	i1, i2, i3, i4, i5       string
+	headerProtectionKeyHex   string
+	contentPaddingAddition   string
+	randomTrailers           string
+	disableCookies           string
+}
+
+func parseAwgBool(val string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(val)) {
+	case "on", "true", "1", "yes":
+		return "true", true
+	case "off", "false", "0", "no":
+		return "false", true
+	default:
+		return "", false
+	}
 }
 
 func b64KeyToHex(b64 string) (string, error) {
@@ -141,6 +156,24 @@ func parseWgQuick(conf string) (*wgQuickConfig, error) {
 				cfg.i4 = val
 			case "i5":
 				cfg.i5 = val
+			case "headerprotectionkey":
+				if val != "" {
+					hexKey, err := b64KeyToHex(val)
+					if err != nil {
+						return nil, fmt.Errorf("HeaderProtectionKey: %w", err)
+					}
+					cfg.headerProtectionKeyHex = hexKey
+				}
+			case "contentpaddingaddition":
+				cfg.contentPaddingAddition = val
+			case "randomtrailers":
+				if b, ok := parseAwgBool(val); ok {
+					cfg.randomTrailers = b
+				}
+			case "disablecookies":
+				if b, ok := parseAwgBool(val); ok {
+					cfg.disableCookies = b
+				}
 			}
 		case "peer":
 			switch key {
@@ -200,6 +233,10 @@ func (c *wgQuickConfig) ipcRequest() string {
 		{"s1", c.s1}, {"s2", c.s2}, {"s3", c.s3}, {"s4", c.s4},
 		{"h1", c.h1}, {"h2", c.h2}, {"h3", c.h3}, {"h4", c.h4},
 		{"i1", c.i1}, {"i2", c.i2}, {"i3", c.i3}, {"i4", c.i4}, {"i5", c.i5},
+		{"header_protection_key", c.headerProtectionKeyHex},
+		{"content_padding_addition", c.contentPaddingAddition},
+		{"random_trailers", c.randomTrailers},
+		{"disable_cookies", c.disableCookies},
 	} {
 		if kv[1] != "" {
 			fmt.Fprintf(&b, "%s=%s\n", kv[0], kv[1])
