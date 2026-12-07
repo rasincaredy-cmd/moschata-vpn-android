@@ -115,6 +115,9 @@ object TunnelManager {
     val vkAnonDisabledPrompt = MutableStateFlow(false)
     /** Звонки, про которые VK ответил «Call not found»: MainActivity предлагает заменить. */
     val endedVkHashes = MutableStateFlow<List<String>>(emptyList())
+    /** Текущий запуск идёт через VK Teams (без ссылок и аккаунта VK). */
+    @Volatile
+    private var teamsActive = false
     val config = MutableStateFlow<String?>(null)
     val stats = MutableStateFlow("Ожидание данных...")
     /** Текст для шторки уведомлений (чистый для юзера по умолчанию или подробный). */
@@ -382,6 +385,16 @@ object TunnelManager {
             }
             startJob = scope.launch {
             try {
+                val teamsMode = if (!params.isAmneziaWgDirect) {
+                    SettingsStore(appContext).vkTeamsCreds.first()
+                } else {
+                    false
+                }
+                teamsActive = teamsMode
+                @Suppress("NAME_SHADOWING")
+                val params = if (teamsMode) params.copy(vkAuthMode = "anonymous", secondaryVkHash = "") else params
+                if (teamsMode && !isSwitching) currentParams = params
+
                 // Дожидаемся завершения фонового teardown от предыдущего stop()
                 // (см. stop(): он больше не блокирует вызывающий поток через
                 // runBlocking, а запускает teardown в stopJob асинхронно) —
@@ -470,12 +483,17 @@ object TunnelManager {
 
                 val targetHash = if (activeHashIndex == 0) params.vkHashes else params.secondaryVkHash
                 
-                // Robust hash parsing: split by comma, newline, or whitespace
-                val hashList = targetHash
-                    .split(Regex("[,\\s\\n]+"))
-                    .map { it.trim() }
-                    .filter { it.isNotEmpty() }
-                    .take(SettingsStore.MAX_VK_HASHES)
+                // В режиме VK Teams ссылки на звонки не используются — клиент создаёт
+                // свой звонок на стороне Mail.ru/OK; Go-флаг -vk всё равно ждёт строку.
+                val hashList = if (teamsMode) {
+                    listOf(SettingsStore.TEAMS_LINK_PLACEHOLDER)
+                } else {
+                    targetHash
+                        .split(Regex("[,\\s\\n]+"))
+                        .map { it.trim() }
+                        .filter { it.isNotEmpty() }
+                        .take(SettingsStore.MAX_VK_HASHES)
+                }
 
                 if (hashList.isEmpty()) {
                     updateLog("hash_error", "Ошибка: Хеш не указан", 99, true)
@@ -499,20 +517,25 @@ object TunnelManager {
                 }
 
                 val hashCount = hashList.size.coerceIn(1, SettingsStore.MAX_VK_HASHES)
-                val accountMode = !params.vkAuthMode.equals("anonymous", ignoreCase = true)
+                val accountMode = !teamsMode && !params.vkAuthMode.equals("anonymous", ignoreCase = true)
                 val accountPerHash = if (accountMode) {
                     SettingsStore(appContext).vkAccountWorkersPerHash.first()
                 } else {
                     0
                 }
-                val totalWorkers = if (accountMode) {
-                    SettingsStore.accountWorkers(hashCount, accountPerHash)
-                } else {
-                    params.workersPerHash.coerceIn(1, SettingsStore.maxAnonymousWorkers(hashCount))
+                val totalWorkers = when {
+                    teamsMode -> SettingsStore.teamsWorkers(params.workersPerHash)
+                    accountMode -> SettingsStore.accountWorkers(hashCount, accountPerHash)
+                    else -> params.workersPerHash.coerceIn(1, SettingsStore.maxAnonymousWorkers(hashCount))
                 }
                 
                 val hashMode = if (activeHashIndex == 0) "Основной" else "Запасной"
-                updateLog("config_info", "[$hashMode] Хешей=$hashCount, Потоков=$totalWorkers", 1)
+                val configInfo = if (teamsMode) {
+                    "[VK Teams] Потоков=$totalWorkers"
+                } else {
+                    "[$hashMode] Хешей=$hashCount, Потоков=$totalWorkers"
+                }
+                updateLog("config_info", configInfo, 1)
 
 
                 // CRITICAL FIX: Use nativeLibraryDir with extractNativeLibs="true"
@@ -550,14 +573,25 @@ object TunnelManager {
                 cmd.add(params.captchaMode)
 
                 cmd.add("-vk-auth")
-                cmd.add(if (params.vkAuthMode.equals("anonymous", ignoreCase = true)) "anonymous" else "account")
+                cmd.add(
+                    when {
+                        teamsMode -> "teams"
+                        params.vkAuthMode.equals("anonymous", ignoreCase = true) -> "anonymous"
+                        else -> "account"
+                    }
+                )
+                if (teamsMode) {
+                    cmd.add("-teams-cache")
+                    cmd.add(SettingsStore.teamsCacheFile(appContext).absolutePath)
+                    updateLog("vk_teams", "[КЛИЕНТ] Креды через VK Teams, ссылки на звонок не нужны", 1, false)
+                }
                 if (accountMode) {
                     cmd.add("-account-per-hash")
                     cmd.add(accountPerHash.toString())
                     updateLog("vk_account_workers", "[КЛИЕНТ] Аккаунт VK: $accountPerHash потоков на ссылку × $hashCount", 1, false)
                 }
 
-                if (params.vkAuthMode.equals("anonymous", ignoreCase = true)) {
+                if (!teamsMode && params.vkAuthMode.equals("anonymous", ignoreCase = true)) {
                     cmd.add("-vk-anon-path")
                     cmd.add(params.vkAnonPath)
                     updateLog("vk_anon_path", "[КЛИЕНТ] Режим VK: ${params.vkAnonPath}", 1, false)
@@ -1079,7 +1113,7 @@ object TunnelManager {
                                     return@forEachLine
                                 }
                             }
-                            lineTrim.contains("9000") || lineTrim.contains("Call not found", true) -> {
+                            !teamsActive && (lineTrim.contains("9000") || lineTrim.contains("Call not found", true)) -> {
                                 currentHashErrorCount++
                                 // Нужно больше попыток, так как 1 воркер может спамить
                                 if (currentHashErrorCount >= 10) {
@@ -2294,7 +2328,7 @@ object TunnelManager {
             appendLine("Протокол: ${p.protocol}")
             appendLine("Воркеров на хеш: ${p.workersPerHash}")
             appendLine("Маскировка: ${p.obfsMode}")
-            appendLine("VK auth: ${p.vkAuthMode} (${p.vkAnonPath})")
+            appendLine("VK auth: " + if (teamsActive) "VK Teams" else "${p.vkAuthMode} (${p.vkAnonPath})")
             appendLine("Captcha: ${p.captchaMode}/${p.captchaSolveMethod}")
             appendLine("DNS: ${p.goDnsArg}")
             appendLine("Без DTLS: ${p.noDtls}")
@@ -2541,11 +2575,14 @@ object TunnelManager {
             lower.contains("lookup") || lower.contains("no such host") ->
                 "DNS не резолвит адрес — смените DNS в ⚙️ → Сеть"
             lower.contains("turn квота") || lower.contains("quota") || lower.contains("486") ->
-                "VK исчерпал TURN-слоты — уменьшите число потоков или смените VK-хеш"
+                if (teamsActive) "VK исчерпал TURN-слоты — уменьшите число потоков"
+                else "VK исчерпал TURN-слоты — уменьшите число потоков или смените VK-хеш"
             lower.contains("turn allocate") ->
-                "Ошибка TURN relay — VK может резать UDP; попробуйте другой хеш или режим капчи"
+                if (teamsActive) "Ошибка TURN relay — VK может резать UDP; попробуйте TURN по TCP"
+                else "Ошибка TURN relay — VK может резать UDP; попробуйте другой хеш или режим капчи"
             lower.contains("rate limit") || lower.contains("flood") || lower.contains("error 29") ->
-                "VK временно ограничил запросы — подождите или смените IP/хеш"
+                if (teamsActive) "VK временно ограничил запросы — подождите или смените IP"
+                else "VK временно ограничил запросы — подождите или смените IP/хеш"
             lower.contains("rtp aead") || lower.contains("auth failed") ->
                 "Ошибка WRAP/RTP — неверный пароль или несовместимая версия сервера"
             lower.contains("timeout") || lower.contains("deadline") ->

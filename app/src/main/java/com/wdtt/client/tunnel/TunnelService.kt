@@ -243,7 +243,7 @@ class TunnelService : Service() {
                     activeProtocolType = activeProtocolType,
                     wireguardConfig = wireguardConfig
                 )
-                if (params.isAmneziaWgDirect || (params.peer.isNotEmpty() && params.vkHashes.isNotEmpty())) {
+                if (params.isAmneziaWgDirect || (params.peer.isNotEmpty() && (params.vkHashes.isNotEmpty() || store.vkTeamsCreds.first()))) {
                     launch(Dispatchers.Main) {
                         startTunnel(params)
                     }
