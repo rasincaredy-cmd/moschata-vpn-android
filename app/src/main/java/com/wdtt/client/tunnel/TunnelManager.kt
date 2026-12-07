@@ -392,7 +392,7 @@ object TunnelManager {
                 }
                 teamsActive = teamsMode
                 @Suppress("NAME_SHADOWING")
-                val params = if (teamsMode) params.copy(vkAuthMode = "anonymous", secondaryVkHash = "") else params
+                val params = if (teamsMode) params.copy(vkAuthMode = "teams", secondaryVkHash = "") else params.copy(vkAuthMode = "account")
                 if (teamsMode && !isSwitching) currentParams = params
 
                 // Дожидаемся завершения фонового teardown от предыдущего stop()
@@ -517,7 +517,7 @@ object TunnelManager {
                 }
 
                 val hashCount = hashList.size.coerceIn(1, SettingsStore.MAX_VK_HASHES)
-                val accountMode = !teamsMode && !params.vkAuthMode.equals("anonymous", ignoreCase = true)
+                val accountMode = !teamsMode
                 val accountPerHash = if (accountMode) {
                     SettingsStore(appContext).vkAccountWorkersPerHash.first()
                 } else {
@@ -573,13 +573,7 @@ object TunnelManager {
                 cmd.add(params.captchaMode)
 
                 cmd.add("-vk-auth")
-                cmd.add(
-                    when {
-                        teamsMode -> "teams"
-                        params.vkAuthMode.equals("anonymous", ignoreCase = true) -> "anonymous"
-                        else -> "account"
-                    }
-                )
+                cmd.add(if (teamsMode) "teams" else "account")
                 if (teamsMode) {
                     cmd.add("-teams-cache")
                     cmd.add(SettingsStore.teamsCacheFile(appContext).absolutePath)
@@ -589,12 +583,6 @@ object TunnelManager {
                     cmd.add("-account-per-hash")
                     cmd.add(accountPerHash.toString())
                     updateLog("vk_account_workers", "[КЛИЕНТ] Аккаунт VK: $accountPerHash потоков на ссылку × $hashCount", 1, false)
-                }
-
-                if (!teamsMode && params.vkAuthMode.equals("anonymous", ignoreCase = true)) {
-                    cmd.add("-vk-anon-path")
-                    cmd.add(params.vkAnonPath)
-                    updateLog("vk_anon_path", "[КЛИЕНТ] Режим VK: ${params.vkAnonPath}", 1, false)
                 }
 
                 cmd.add("-go-dns")

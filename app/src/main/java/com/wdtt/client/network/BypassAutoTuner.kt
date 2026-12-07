@@ -272,7 +272,7 @@ object BypassAutoTuner {
             if (teams) {
                 addAll(listOf("-vk-auth", "teams", "-teams-cache", SettingsStore.teamsCacheFile(context).absolutePath))
             } else {
-                addAll(listOf("-vk-auth", if (vkAuthMode.equals("account", true)) "account" else "anonymous"))
+                addAll(listOf("-vk-auth", "account"))
             }
             addAll(listOf("-peer", peer))
             addAll(listOf("-vk", hashList.take(SettingsStore.MAX_VK_HASHES).joinToString(",")))

@@ -108,11 +108,8 @@ fun DashboardScreen(
     val connectionMode by settingsStore.connectionMode.collectAsStateWithLifecycle(initialValue = SettingsStore.CONNECTION_MODE_VPN)
     val workersPerHash by settingsStore.workersPerHash.collectAsStateWithLifecycle(initialValue = 9)
     val turnTransport by settingsStore.turnTransport.collectAsStateWithLifecycle(initialValue = SettingsStore.TURN_TRANSPORT_UDP)
-    val captchaMode by settingsStore.captchaMode.collectAsStateWithLifecycle(initialValue = "auto")
-    val captchaSolveMethod by settingsStore.captchaSolveMethod.collectAsStateWithLifecycle(initialValue = "auto")
     val vkTeamsCreds by settingsStore.vkTeamsCreds.collectAsStateWithLifecycle(initialValue = true)
     val obfsMode by settingsStore.obfsMode.collectAsStateWithLifecycle(initialValue = "unified")
-    val vkAuthMode by settingsStore.vkAuthMode.collectAsStateWithLifecycle(initialValue = "anonymous")
     val accountPerHash by settingsStore.vkAccountWorkersPerHash.collectAsStateWithLifecycle(
         initialValue = SettingsStore.VK_ACCOUNT_DEFAULT_WORKERS_PER_HASH
     )
@@ -987,16 +984,9 @@ fun DashboardScreen(
                                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.25f))
 
                                     // Компактный аккордеон тонких настроек обхода БС
-                                    val isManualCaptcha = captchaMode == "wv" && captchaSolveMethod == "manual"
-                                    val isRjsCaptcha = captchaMode == "rjs"
-                                    val captchaSummary = when {
-                                        isManualCaptcha -> "Ручная"
-                                        isRjsCaptcha -> "Без окна"
-                                        else -> "Авто"
-                                    }
                                     val protoSummary = if (connectionMode == SettingsStore.CONNECTION_MODE_RAWTUN) "Raw IP" else "WG"
                                     val transportSummary = if (turnTransportDefault == SettingsStore.TURN_TRANSPORT_TCP) "TCP 443" else "UDP"
-                                    val vkAccountMode = !vkTeamsCreds && !vkAuthMode.equals("anonymous", ignoreCase = true)
+                                    val vkAccountMode = !vkTeamsCreds
                                     val obfsShort = when (obfsMode) {
                                         "video" -> "Видео"
                                         "unified" -> "Микс"
@@ -1004,10 +994,10 @@ fun DashboardScreen(
                                     }
                                     val totalAccountWorkers = SettingsStore.accountWorkers(hashCount, accountPerHash)
                                     val teamsWorkersCount = SettingsStore.teamsWorkers(workersPerHash)
-                                    val bypassSummary = when {
-                                        vkTeamsCreds -> "VK Teams · $teamsWorkersCount потоков · $obfsShort · $protoSummary ($transportSummary)"
-                                        vkAccountMode -> "Аккаунт VK · ${accountPerHash}×$hashCount ($totalAccountWorkers потоков) · $obfsShort · $protoSummary ($transportSummary)"
-                                        else -> "Анонимно · $captchaSummary · $workersPerHash потоков · $obfsShort · $protoSummary ($transportSummary)"
+                                    val bypassSummary = if (vkTeamsCreds) {
+                                        "VK Teams · $teamsWorkersCount потоков · $obfsShort · $protoSummary ($transportSummary)"
+                                    } else {
+                                        "Аккаунт VK · ${accountPerHash}×$hashCount ($totalAccountWorkers потоков) · $obfsShort · $protoSummary ($transportSummary)"
                                     }
 
                                     Row(
@@ -1041,7 +1031,7 @@ fun DashboardScreen(
 
                                     AnimatedVisibility(visible = bypassSettingsExpanded) {
                                         Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                                            // Способ получения TURN-кредов: VK Teams (без входа) или Ссылки VK
+                                            // Способ получения TURN-кредов: VK Teams (без входа) или Аккаунт VK
                                             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                                 Text(
                                                     text = "Способ подключения",
@@ -1056,160 +1046,88 @@ fun DashboardScreen(
                                                 ) {
                                                     FilterChip(
                                                         selected = vkTeamsCreds,
-                                                        enabled = !tunnelRunning,
+                                                        enabled = !tunnelRunning && !vkAuthBusy,
                                                         onClick = { scope.launch { settingsStore.saveVkTeamsCreds(true) } },
                                                         label = { Text("VK Teams (без входа)") }
                                                     )
                                                     FilterChip(
                                                         selected = !vkTeamsCreds,
-                                                        enabled = !tunnelRunning,
-                                                        onClick = { scope.launch { settingsStore.saveVkTeamsCreds(false) } },
-                                                        label = { Text("Ссылки VK") }
+                                                        enabled = !tunnelRunning && !vkAuthBusy,
+                                                        onClick = {
+                                                            scope.launch {
+                                                                settingsStore.saveVkTeamsCreds(false)
+                                                                settingsStore.saveVkAuthMode("account")
+                                                            }
+                                                        },
+                                                        label = { Text("Аккаунт VK") }
                                                     )
                                                 }
                                                 Text(
                                                     text = if (vkTeamsCreds) {
                                                         "Ничего настраивать не нужно: ни ссылок на звонки, ни входа в VK."
                                                     } else {
-                                                        "Запасной способ через ссылки на звонки VK (анонимно или с аккаунтом)."
+                                                        "Запасной способ через аккаунт VK (лучше использовать дополнительный аккаунт)."
                                                     },
                                                     style = MaterialTheme.typography.labelSmall,
                                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                                 )
                                             }
 
-                                            // Авторизация VK (только если выбран запасной режим «Ссылки VK»)
+                                            // Вход в аккаунт VK (только если выбран запасной режим «Аккаунт VK»)
                                             AnimatedVisibility(visible = !vkTeamsCreds) {
-                                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                                    Text(
-                                                        text = "Авторизация VK",
-                                                        style = MaterialTheme.typography.labelMedium,
-                                                        fontWeight = FontWeight.SemiBold,
-                                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                                    )
-                                                    FlowRow(
-                                                        modifier = Modifier.fillMaxWidth(),
-                                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                                        verticalArrangement = Arrangement.spacedBy(6.dp)
-                                                    ) {
-                                                        FilterChip(
-                                                            selected = !vkAccountMode,
-                                                            enabled = !tunnelRunning && !vkAuthBusy,
-                                                            onClick = { scope.launch { settingsStore.saveVkAuthMode("anonymous") } },
-                                                            label = { Text("Анонимно") }
-                                                        )
-                                                        FilterChip(
-                                                            selected = vkAccountMode,
-                                                            enabled = !tunnelRunning && !vkAuthBusy,
-                                                            onClick = { scope.launch { settingsStore.saveVkAuthMode("account") } },
-                                                            label = { Text("Через аккаунт VK") }
-                                                        )
-                                                    }
-                                                    if (vkAccountMode) {
-                                                        Row(
-                                                            modifier = Modifier.fillMaxWidth(),
-                                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                                            verticalAlignment = Alignment.CenterVertically
-                                                        ) {
-                                                            OutlinedButton(
-                                                                onClick = {
-                                                                    scope.launch {
-                                                                        vkAuthBusy = true
-                                                                        try {
-                                                                            val result = VkAuthWebViewManager.loginOnly(context)
-                                                                            result.onSuccess {
-                                                                                vkLoggedIn = true
-                                                                                vkAccount = VkAccountInfo.current(context)
-                                                                                Toast.makeText(context, "Вход в VK выполнен", Toast.LENGTH_SHORT).show()
-                                                                            }.onFailure {
-                                                                                vkLoggedIn = VkAuthWebViewManager.hasVkSessionCookie()
-                                                                                Toast.makeText(context, "VK: ${it.message ?: "ошибка входа"}", Toast.LENGTH_LONG).show()
-                                                                            }
-                                                                        } finally {
-                                                                            vkAuthBusy = false
-                                                                        }
+                                                Row(
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                    verticalAlignment = Alignment.CenterVertically
+                                                ) {
+                                                    OutlinedButton(
+                                                        onClick = {
+                                                            scope.launch {
+                                                                vkAuthBusy = true
+                                                                try {
+                                                                    val result = VkAuthWebViewManager.loginOnly(context)
+                                                                    result.onSuccess {
+                                                                        vkLoggedIn = true
+                                                                        vkAccount = VkAccountInfo.current(context)
+                                                                        Toast.makeText(context, "Вход в VK выполнен", Toast.LENGTH_SHORT).show()
+                                                                    }.onFailure {
+                                                                        vkLoggedIn = VkAuthWebViewManager.hasVkSessionCookie()
+                                                                        Toast.makeText(context, "VK: ${it.message ?: "ошибка входа"}", Toast.LENGTH_LONG).show()
                                                                     }
-                                                                },
-                                                                enabled = !tunnelRunning && !vkAuthBusy,
-                                                                modifier = Modifier.weight(1f),
-                                                                shape = RoundedCornerShape(10.dp)
-                                                            ) {
-                                                                Text(
-                                                                    when {
-                                                                        vkAuthBusy -> "Ожидание входа VK..."
-                                                                        vkLoggedIn && vkAccount != null -> "${vkAccount!!.name} ✓ (сменить)"
-                                                                        vkLoggedIn -> "Аккаунт VK ✓ (сменить)"
-                                                                        else -> "Войти в VK"
-                                                                    },
-                                                                    fontSize = 12.sp,
-                                                                    maxLines = 1,
-                                                                    overflow = TextOverflow.Ellipsis
-                                                                )
-                                                            }
-                                                            if (vkLoggedIn) {
-                                                                TextButton(
-                                                                    onClick = {
-                                                                        VkAuthWebViewManager.clearVkAuthCookies()
-                                                                        VkCallLiveness.resetToken()
-                                                                        vkLoggedIn = false
-                                                                        vkAccount = null
-                                                                        Toast.makeText(context, "Сессия VK очищена", Toast.LENGTH_SHORT).show()
-                                                                    },
-                                                                    enabled = !tunnelRunning && !vkAuthBusy
-                                                                ) {
-                                                                    Text("Выйти", fontSize = 12.sp)
+                                                                } finally {
+                                                                    vkAuthBusy = false
                                                                 }
                                                             }
-                                                        }
-                                                    }
-                                                }
-                                            }
-
-                                            // Прохождение капчи VK (только для «Ссылки VK» в анонимном режиме)
-                                            AnimatedVisibility(visible = !vkTeamsCreds && !vkAccountMode) {
-                                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                                    Text(
-                                                        text = "Капча VK",
-                                                        style = MaterialTheme.typography.labelMedium,
-                                                        fontWeight = FontWeight.SemiBold,
-                                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                                    )
-                                                    FlowRow(
-                                                        modifier = Modifier.fillMaxWidth(),
-                                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                                                        },
+                                                        enabled = !tunnelRunning && !vkAuthBusy,
+                                                        modifier = Modifier.weight(1f),
+                                                        shape = RoundedCornerShape(10.dp)
                                                     ) {
-                                                        val isAuto = !isManualCaptcha && !isRjsCaptcha
-
-                                                        FilterChip(
-                                                            selected = isAuto,
-                                                            onClick = {
-                                                                scope.launch {
-                                                                    settingsStore.saveCaptchaMode("auto")
-                                                                    settingsStore.saveCaptchaSolveMethod("auto")
-                                                                }
+                                                        Text(
+                                                            when {
+                                                                vkAuthBusy -> "Ожидание входа VK..."
+                                                                vkLoggedIn && vkAccount != null -> "${vkAccount!!.name} ✓ (сменить)"
+                                                                vkLoggedIn -> "Аккаунт VK ✓ (сменить)"
+                                                                else -> "Войти в VK"
                                                             },
-                                                            label = { Text("Авто") }
+                                                            fontSize = 12.sp,
+                                                            maxLines = 1,
+                                                            overflow = TextOverflow.Ellipsis
                                                         )
-                                                        FilterChip(
-                                                            selected = isManualCaptcha,
+                                                    }
+                                                    if (vkLoggedIn) {
+                                                        TextButton(
                                                             onClick = {
-                                                                scope.launch {
-                                                                    settingsStore.saveCaptchaMode("wv")
-                                                                    settingsStore.saveCaptchaSolveMethod("manual")
-                                                                }
+                                                                VkAuthWebViewManager.clearVkAuthCookies()
+                                                                VkCallLiveness.resetToken()
+                                                                vkLoggedIn = false
+                                                                vkAccount = null
+                                                                Toast.makeText(context, "Сессия VK очищена", Toast.LENGTH_SHORT).show()
                                                             },
-                                                            label = { Text("Вручную (окно)") }
-                                                        )
-                                                        FilterChip(
-                                                            selected = isRjsCaptcha,
-                                                            onClick = {
-                                                                scope.launch {
-                                                                    settingsStore.saveCaptchaMode("rjs")
-                                                                }
-                                                            },
-                                                            label = { Text("Без окна (Go)") }
-                                                        )
+                                                            enabled = !tunnelRunning && !vkAuthBusy
+                                                        ) {
+                                                            Text("Выйти", fontSize = 12.sp)
+                                                        }
                                                     }
                                                 }
                                             }

@@ -485,7 +485,7 @@ class SettingsStore(context: Context) {
     // ═══ Captcha Solve Mode ═══
     val captchaMode: Flow<String> = dataStore.data.map { it[CAPTCHA_MODE] ?: "auto" }
     val captchaSolveMethod: Flow<String> = dataStore.data.map { it[CAPTCHA_SOLVE_METHOD] ?: "auto" }
-    val vkAuthMode: Flow<String> = dataStore.data.map { it[VK_AUTH_MODE] ?: "anonymous" }
+    val vkAuthMode: Flow<String> = dataStore.data.map { "account" }
     val vkAccountWorkersPerHash: Flow<Int> = dataStore.data.map {
         clampAccountWorkersPerHash(it[VK_ACCOUNT_WORKERS_PER_HASH] ?: 0)
     }
