@@ -53,6 +53,9 @@ fun SettingsSheet(
     val developerModeEnabled by settingsStore.developerModeEnabled.collectAsStateWithLifecycle(initialValue = false)
     val goDnsPreset by settingsStore.goDnsPreset.collectAsStateWithLifecycle(initialValue = "yandex")
     val detailedLogs by settingsStore.detailedLogs.collectAsStateWithLifecycle(initialValue = false)
+    val subAutoRefreshHours by settingsStore.subscriptionAutoRefreshHours.collectAsStateWithLifecycle(
+        initialValue = SettingsStore.DEFAULT_SUB_AUTO_REFRESH_HOURS
+    )
     val currentProfileName by settingsStore.currentProfileName.collectAsStateWithLifecycle(initialValue = "")
     val peer by settingsStore.peer.collectAsStateWithLifecycle(initialValue = "")
 
@@ -213,6 +216,37 @@ fun SettingsSheet(
                                 scope.launch { settingsStore.saveExtendedNotificationStats(checked) }
                             }
                         )
+                    }
+
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.3f))
+
+                    // Автообновление подписки
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text("Автообновление подписки", style = MaterialTheme.typography.bodyMedium)
+                        Text(
+                            "Автоматически подтягивает новый адрес сервера при запуске или сбое подключения",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            listOf(
+                                SettingsStore.SUB_AUTO_REFRESH_EVERY_OPEN to "При входе",
+                                12 to "12 ч",
+                                24 to "24 ч",
+                                SettingsStore.SUB_AUTO_REFRESH_NEVER to "Выкл"
+                            ).forEach { (hours, label) ->
+                                FilterChip(
+                                    selected = subAutoRefreshHours == hours,
+                                    onClick = { scope.launch { settingsStore.saveSubscriptionAutoRefreshHours(hours) } },
+                                    label = { Text(label) }
+                                )
+                            }
+                        }
                     }
 
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.3f))

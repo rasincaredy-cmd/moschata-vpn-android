@@ -238,6 +238,41 @@ class MainActivity : ComponentActivity() {
                 } catch (_: Exception) {}
             }
 
+            // Тихое автообновление подписок (по умолчанию раз в 12 часов при открытии)
+            LaunchedEffect(Unit) {
+                try {
+                    if (!TunnelManager.running.value && !TunnelManager.isConnecting.value) {
+                        val intervalHours = settingsStore.subscriptionAutoRefreshHours.first()
+                        ProfilesStore(applicationContext).autoRefreshSubscriptionsIfDue(intervalHours)
+                    }
+                } catch (_: Exception) {}
+            }
+
+            // Если подключение оборвалось с ошибкой (например, сменился IP сервера) —
+            // пробуем тихо подтянуть свежую подписку из Yandex Cloud (не чаще раза в 10 минут).
+            var lastFailureRefreshAtMs by remember { mutableLongStateOf(0L) }
+            val fatalErrorForRefresh by TunnelManager.lastFatalError.collectAsStateWithLifecycle()
+            LaunchedEffect(fatalErrorForRefresh) {
+                if (fatalErrorForRefresh != null &&
+                    !TunnelManager.running.value &&
+                    !TunnelManager.isConnecting.value
+                ) {
+                    val intervalHours = runCatching { settingsStore.subscriptionAutoRefreshHours.first() }
+                        .getOrDefault(SettingsStore.DEFAULT_SUB_AUTO_REFRESH_HOURS)
+                    val now = System.currentTimeMillis()
+                    if (intervalHours != SettingsStore.SUB_AUTO_REFRESH_NEVER &&
+                        now - lastFailureRefreshAtMs >= 10 * 60 * 1000L
+                    ) {
+                        lastFailureRefreshAtMs = now
+                        runCatching {
+                            ProfilesStore(applicationContext).autoRefreshSubscriptionsIfDue(
+                                SettingsStore.SUB_AUTO_REFRESH_EVERY_OPEN
+                            )
+                        }
+                    }
+                }
+            }
+
             WDTTTheme(
                 themeMode = themeMode,
                 dynamicColor = isDynamicColor,

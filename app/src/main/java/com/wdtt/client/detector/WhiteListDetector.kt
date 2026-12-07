@@ -302,6 +302,7 @@ data class BypassGateResult(
 object WhiteListDetectorManager {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val detector = WhiteListDetector(probeTimeoutMs = 1800L)
+    private const val AUTO_CHECK_COOLDOWN_MS = 5 * 60 * 1000L
 
     private val _report = MutableStateFlow<DetectionReport?>(null)
     val report = _report.asStateFlow()
@@ -313,7 +314,20 @@ object WhiteListDetectorManager {
     private var networkCallbackRegistered = false
 
     @Volatile
-    private var lastObservedNetworkHandle: Long? = null
+    private var lastObservedTransportKey: String? = null
+
+    @Volatile
+    private var lastAutoCheckAtMs: Long = 0L
+
+    private fun transportKey(caps: NetworkCapabilities?): String {
+        if (caps == null) return "unknown"
+        return when {
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "wifi"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "cell"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "eth"
+            else -> "other"
+        }
+    }
 
     fun ensureNetworkTracked(context: Context) {
         if (networkCallbackRegistered) return
@@ -322,27 +336,25 @@ object WhiteListDetectorManager {
             val cm = runCatching {
                 context.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
             }.getOrNull() ?: return
-            lastObservedNetworkHandle = runCatching { cm.activeNetwork?.networkHandle }.getOrNull()
+            lastObservedTransportKey = runCatching {
+                cm.activeNetwork?.let { net ->
+                    val caps = cm.getNetworkCapabilities(net)
+                    if (caps != null && !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) transportKey(caps) else null
+                }
+            }.getOrNull()
             val callback = object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
-                    val handle = network.networkHandle
-                    val changed = lastObservedNetworkHandle != null && lastObservedNetworkHandle != handle
-                    lastObservedNetworkHandle = handle
-                    // Не сбрасываем статус оператора, если смена default network вызвана самим VPN-туннелем.
-                    if (changed && !TunnelManager.running.value && !TunnelManager.isConnecting.value) {
-                        val caps = runCatching { cm.getNetworkCapabilities(network) }.getOrNull()
-                        if (caps == null || !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
-                            _report.value = null
-                        }
-                    }
-                }
-
-                override fun onLost(network: Network) {
-                    if (!TunnelManager.running.value && !TunnelManager.isConnecting.value) {
-                        if (lastObservedNetworkHandle == network.networkHandle) {
-                            lastObservedNetworkHandle = null
-                            _report.value = null
-                        }
+                    if (TunnelManager.running.value || TunnelManager.isConnecting.value) return
+                    val caps = runCatching { cm.getNetworkCapabilities(network) }.getOrNull()
+                    if (caps == null || caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return
+                    val key = transportKey(caps)
+                    val changed = lastObservedTransportKey != null && lastObservedTransportKey != key
+                    lastObservedTransportKey = key
+                    // Сбрасываем старый отчёт только при реальной смене типа сети (Wi-Fi ↔ сотовая),
+                    // а не при каждом кратковременном моргании связи.
+                    if (changed) {
+                        _report.value = null
+                        lastAutoCheckAtMs = 0L
                     }
                 }
             }
@@ -376,7 +388,14 @@ object WhiteListDetectorManager {
 
     fun runCheckIfUnchecked(context: Context) {
         ensureNetworkTracked(context)
-        if (_report.value == null && !_isChecking.value && !TunnelManager.running.value && !TunnelManager.isConnecting.value) {
+        val now = System.currentTimeMillis()
+        if (_report.value == null &&
+            !_isChecking.value &&
+            !TunnelManager.running.value &&
+            !TunnelManager.isConnecting.value &&
+            (now - lastAutoCheckAtMs) >= AUTO_CHECK_COOLDOWN_MS
+        ) {
+            lastAutoCheckAtMs = now
             runCheck(viaVpn = false)
         }
     }

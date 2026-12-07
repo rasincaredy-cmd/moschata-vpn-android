@@ -22,8 +22,8 @@ android {
         applicationId = "com.moschata.vpn"
         minSdk = 28
         targetSdk = 35
-        versionCode = 81
-        versionName = "1.8.1"
+        versionCode = 82
+        versionName = "1.8.2"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
