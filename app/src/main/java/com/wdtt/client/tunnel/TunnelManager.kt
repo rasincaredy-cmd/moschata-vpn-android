@@ -393,7 +393,7 @@ object TunnelManager {
                 teamsActive = teamsMode
                 @Suppress("NAME_SHADOWING")
                 val params = if (teamsMode) params.copy(vkAuthMode = "teams", secondaryVkHash = "") else params.copy(vkAuthMode = "account")
-                if (teamsMode && !isSwitching) currentParams = params
+                if (!isSwitching) currentParams = params
 
                 // Дожидаемся завершения фонового teardown от предыдущего stop()
                 // (см. stop(): он больше не блокирует вызывающий поток через
@@ -745,7 +745,7 @@ object TunnelManager {
                     advanceConnectionPipeline(ConnectionStep.DNS, ConnectionStep.VK)
                 }
 
-                if (!params.vkAuthMode.equals("anonymous", ignoreCase = true)) {
+                if (requiresVkAccountLogin(params.vkAuthMode)) {
                     try {
                         stats.value = "VK: вход в звонок…"
                         updateLog("vk_auth_start", "[VK Auth] Вход в звонок…", 5, false)
@@ -2349,8 +2349,11 @@ object TunnelManager {
         pipelineStepTimeoutJob = null
     }
 
+    internal fun requiresVkAccountLogin(vkAuthMode: String?): Boolean =
+        vkAuthMode.equals("account", ignoreCase = true)
+
     private fun isAccountVkAuthActive(): Boolean =
-        currentParams?.vkAuthMode?.equals("anonymous", ignoreCase = true) == false
+        requiresVkAccountLogin(currentParams?.vkAuthMode)
 
     private fun pipelineTimeoutFor(step: ConnectionStep): Long = when (step) {
         ConnectionStep.VK -> PIPELINE_VK_STEP_TIMEOUT_MS

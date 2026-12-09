@@ -1,6 +1,7 @@
 package com.wdtt.client
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -30,5 +31,15 @@ class TeamsAndAutoTuneTest {
         assertTrue(candidates.any { it.connectionMode == SettingsStore.CONNECTION_MODE_RAWTUN && it.turnTransport == "tcp" })
         assertTrue(candidates.any { it.connectionMode == SettingsStore.CONNECTION_MODE_VPN && it.turnTransport == "tcp" })
         assertTrue(candidates.any { it.noDtls && it.turnTransport == "tcp" })
+    }
+
+    @Test
+    fun vkTeamsSkipsInteractiveVkAccountLogin() {
+        assertFalse(TunnelManager.requiresVkAccountLogin("teams"))
+        assertFalse(TunnelManager.requiresVkAccountLogin("TEAMS"))
+        assertFalse(TunnelManager.requiresVkAccountLogin("anonymous"))
+        assertFalse(TunnelManager.requiresVkAccountLogin(null))
+        assertTrue(TunnelManager.requiresVkAccountLogin("account"))
+        assertTrue(TunnelManager.requiresVkAccountLogin("Account"))
     }
 }

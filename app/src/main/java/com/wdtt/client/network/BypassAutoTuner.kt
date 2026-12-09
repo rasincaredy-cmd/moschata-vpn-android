@@ -195,6 +195,22 @@ object BypassAutoTuner {
             ) ?: "unknown"
             val networkDns = NetworkDns.current(context)
             val profileDtlsPort = PeerAddress.port(profile.peer) ?: dtlsPort
+            val credsFilePath = if (!teams) {
+                val credsByHash = runCatching {
+                    VkAuthWebViewManager.authenticateAll(context, hashList)
+                }.getOrElse { err ->
+                    _state.value = AutoTuneState(
+                        running = false,
+                        finished = true,
+                        steps = initialSteps,
+                        error = err.message ?: "Ошибка авторизации VK"
+                    )
+                    return
+                }
+                VkAuthWebViewManager.writeCredsFile(context, credsByHash).absolutePath
+            } else {
+                null
+            }
 
             for (idx in candidates.indices) {
                 val cand = candidates[idx]
@@ -207,6 +223,7 @@ object BypassAutoTuner {
                     cand = cand,
                     teams = teams,
                     vkAuthMode = vkAuthMode,
+                    credsFilePath = credsFilePath,
                     hashList = hashList,
                     androidId = androidId,
                     turnHosts = turnHosts,
@@ -251,6 +268,7 @@ object BypassAutoTuner {
         cand: AutoTuneCandidate,
         teams: Boolean,
         vkAuthMode: String,
+        credsFilePath: String?,
         hashList: List<String>,
         androidId: String,
         turnHosts: String,
@@ -273,6 +291,9 @@ object BypassAutoTuner {
                 addAll(listOf("-vk-auth", "teams", "-teams-cache", SettingsStore.teamsCacheFile(context).absolutePath))
             } else {
                 addAll(listOf("-vk-auth", "account"))
+                if (!credsFilePath.isNullOrBlank()) {
+                    addAll(listOf("-vk-creds-file", credsFilePath))
+                }
             }
             addAll(listOf("-peer", peer))
             addAll(listOf("-vk", hashList.take(SettingsStore.MAX_VK_HASHES).joinToString(",")))

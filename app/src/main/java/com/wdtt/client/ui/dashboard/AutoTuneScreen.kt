@@ -2,6 +2,7 @@ package com.wdtt.client.ui.dashboard
 
 import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -45,6 +46,26 @@ fun AutoTuneScreen(
     }
 
     val doneCount = steps.count { it.status == AutoTuneStepStatus.SUCCESS || it.status == AutoTuneStepStatus.FAILED }
+
+    fun applyAndConnect(candidate: AutoTuneCandidate) {
+        val target = bypassProfile ?: return
+        BypassAutoTuner.stop()
+        scope.launch {
+            BypassAutoTuner.applyCandidate(
+                context,
+                settingsStore,
+                profilesStore,
+                target,
+                candidate
+            )
+            Toast.makeText(
+                context,
+                "Применено: ${candidate.title}",
+                Toast.LENGTH_SHORT
+            ).show()
+            onApplyAndConnect()
+        }
+    }
 
     LazyColumn(
         modifier = Modifier
@@ -171,25 +192,7 @@ fun AutoTuneScreen(
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                         Button(
-                            onClick = {
-                                val target = bypassProfile ?: return@Button
-                                BypassAutoTuner.stop()
-                                scope.launch {
-                                    BypassAutoTuner.applyCandidate(
-                                        context,
-                                        settingsStore,
-                                        profilesStore,
-                                        target,
-                                        winner.candidate
-                                    )
-                                    Toast.makeText(
-                                        context,
-                                        "Применено: ${winner.candidate.title}",
-                                        Toast.LENGTH_SHORT
-                                    ).show()
-                                    onApplyAndConnect()
-                                }
-                            },
+                            onClick = { applyAndConnect(winner.candidate) },
                             modifier = Modifier.fillMaxWidth(),
                             shape = RoundedCornerShape(12.dp)
                         ) {
@@ -201,17 +204,28 @@ fun AutoTuneScreen(
         }
 
         items(steps, key = { it.candidate.id }) { step ->
-            val borderColor = when (step.status) {
-                AutoTuneStepStatus.SUCCESS -> Color(0xFF4CAF50).copy(alpha = 0.5f)
-                AutoTuneStepStatus.CHECKING -> MaterialTheme.colorScheme.primary
-                AutoTuneStepStatus.FAILED -> MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.3f)
-                AutoTuneStepStatus.PENDING -> MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.2f)
+            val canApply = step.status == AutoTuneStepStatus.SUCCESS && bypassProfile != null
+            val isBest = state.best?.candidate?.id == step.candidate.id
+            val borderColor = when {
+                isBest && canApply -> Color(0xFF4CAF50).copy(alpha = 0.8f)
+                step.status == AutoTuneStepStatus.SUCCESS -> Color(0xFF4CAF50).copy(alpha = 0.5f)
+                step.status == AutoTuneStepStatus.CHECKING -> MaterialTheme.colorScheme.primary
+                step.status == AutoTuneStepStatus.FAILED -> MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.3f)
+                else -> MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.2f)
             }
             Surface(
                 shape = RoundedCornerShape(14.dp),
                 color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.25f),
                 border = BorderStroke(1.dp, borderColor),
-                modifier = Modifier.fillMaxWidth()
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .then(
+                        if (canApply) {
+                            Modifier.clickable { applyAndConnect(step.candidate) }
+                        } else {
+                            Modifier
+                        }
+                    )
             ) {
                 Row(
                     modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
@@ -250,7 +264,8 @@ fun AutoTuneScreen(
                         Text(
                             text = step.candidate.title,
                             style = MaterialTheme.typography.bodyMedium,
-                            fontWeight = FontWeight.SemiBold
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onSurface
                         )
                         Text(
                             text = step.candidate.subtitle,
@@ -268,6 +283,17 @@ fun AutoTuneScreen(
                                     else -> MaterialTheme.colorScheme.onSurfaceVariant
                                 }
                             )
+                        }
+                    }
+
+                    if (canApply) {
+                        OutlinedButton(
+                            onClick = { applyAndConnect(step.candidate) },
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.height(32.dp)
+                        ) {
+                            Text("Выбрать", fontSize = 12.sp)
                         }
                     }
                 }

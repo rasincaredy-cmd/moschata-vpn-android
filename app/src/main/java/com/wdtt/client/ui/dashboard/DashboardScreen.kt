@@ -353,6 +353,7 @@ fun DashboardScreen(
                     onApplyAndConnect = {
                         currentOverlayScreen = null
                         dismissedError = true
+                        TunnelManager.lastFatalError.value = null
                         if (!tunnelRunning && !tunnelConnecting) {
                             onToggleConnection()
                         }
