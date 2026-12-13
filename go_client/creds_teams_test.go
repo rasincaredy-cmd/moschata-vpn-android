@@ -239,3 +239,30 @@ func TestTeamsLive(t *testing.T) {
 	}
 	t.Logf("TURN %v, expires in %v", creds.ServerAddrs, time.Until(creds.ExpiresAt))
 }
+
+func TestTeamsDiskCacheRecoversFromBackup(t *testing.T) {
+	withFakeSource(t, fakeTeams(t, time.Now(), goodTurnReply()))
+	cachePath := filepath.Join(t.TempDir(), "creds.json")
+	setTeamsCacheFile(cachePath)
+
+	creds := TurnCredentials{
+		Username:    "u1",
+		Password:    "p1",
+		ServerAddrs: []string{"192.0.2.10:3478"},
+		ExpiresAt:   time.Now().Add(4 * time.Hour),
+	}
+	saveTeamsStored(100, creds)
+
+	// Имитируем повреждение основного файла (обрыв записи / мусор).
+	if err := os.WriteFile(cachePath, []byte("{broken"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	got, ok := loadTeamsStored(100, time.Now())
+	if !ok {
+		t.Fatal("expected recovery from .bak cache")
+	}
+	if got.Username != "u1" || got.Password != "p1" {
+		t.Fatalf("recovered creds mismatch: %+v", got)
+	}
+}

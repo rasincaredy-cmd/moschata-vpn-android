@@ -46,11 +46,20 @@ object PingHelper {
             }
             android.util.Log.d("PingHelper", "Hash: ${firstHash.take(8)}... Peer: ${profile.peer}")
 
+            val connMode = SettingsStore.normalizeConnectionMode(store.connectionMode.first())
+            val isRawTun = connMode == SettingsStore.CONNECTION_MODE_RAWTUN
+            val noDtls = !isRawTun && store.noDtlsEnabled.first()
             val manualPorts = store.manualPortsEnabled.first()
-            val defaultPort = if (manualPorts) store.serverDtlsPort.first() else 56000
-            val peerWithPort = PeerAddress.ensurePort(profile.peer, defaultPort)
+            val defaultPort = when {
+                isRawTun -> if (manualPorts) store.serverRawPort.first() else 56003
+                noDtls -> if (manualPorts) store.serverDirectPort.first() else 56002
+                else -> if (manualPorts) store.serverDtlsPort.first() else 56000
+            }
+            val peerWithPort = PeerAddress.withPort(profile.peer, defaultPort)
 
             val goDnsArg = store.resolveGoDnsArg()
+            val turnTransport = store.turnTransport.first()
+            val obfsMode = store.obfsMode.first()
             val cmd = mutableListOf(
                 binaryPath,
                 "-ping-only",
@@ -58,7 +67,14 @@ object PingHelper {
                 "-vk", firstHash,
                 "-password", profile.password,
                 "-go-dns", goDnsArg,
+                "-turn-transport", turnTransport,
+                "-obfs", obfsMode,
             )
+            if (isRawTun) {
+                cmd += listOf("-mode", "rawtun")
+            } else if (noDtls) {
+                cmd += "-notls"
+            }
             if (teams) {
                 cmd += listOf("-vk-auth", "teams", "-teams-cache", SettingsStore.teamsCacheFile(context).absolutePath)
             }

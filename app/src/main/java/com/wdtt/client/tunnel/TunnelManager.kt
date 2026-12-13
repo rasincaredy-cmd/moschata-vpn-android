@@ -67,6 +67,9 @@ object TunnelManager {
     @Volatile private var lastDownlinkMb = 0.0
     @Volatile private var lastUplinkChangedAtMs = 0L
     @Volatile private var lastDownlinkChangedAtMs = 0L
+    @Volatile private var lastDownlinkBaselineUpMb = 0.0
+    @Volatile private var uplinkWithoutDownlinkSinceMs = 0L
+    @Volatile private var lastStallRecoveryAtMs = 0L
     private var lastReconnectAtMs = 0L
     private val reconnectMutex = Mutex()
     @Volatile private var keepWireGuardOnNextConfig = false
@@ -77,6 +80,9 @@ object TunnelManager {
     private const val STALE_STATS_MS = 90_000L
     private const val HEALTH_CHECK_GRACE_MS = 120_000L
     private const val MIN_RECONNECT_INTERVAL_MS = 10_000L
+    private const val SILENT_DEGRADATION_MS = 22_000L
+    private const val SILENT_DEGRADATION_MIN_UPLINK_DELTA_MB = 0.04
+    private const val SILENT_DEGRADATION_COOLDOWN_MS = 45_000L
     private var activeHashIndex = 0 // 0: primary, 1: secondary
     private var currentParams: TunnelParams? = null
     // Имя unix-сокета (без "@") для передачи TUN fd в go_client в режиме rawtun.
@@ -1189,13 +1195,24 @@ object TunnelManager {
                             }
                         }
 
-                        val downlinkMb = Regex("↓\\s*([\\d.,]+)").find(msg)
+                        val downlinkMb = Regex("↓\\s*([\\d.,]+)\\s*МБ(?!/с)").find(msg)
                             ?.groupValues?.getOrNull(1)?.replace(",", ".")?.toDoubleOrNull()
-                        val uplinkMb = Regex("↑\\s*([\\d.,]+)").find(msg)
+                        val uplinkMb = Regex("↑\\s*([\\d.,]+)\\s*МБ(?!/с)").find(msg)
                             ?.groupValues?.getOrNull(1)?.replace(",", ".")?.toDoubleOrNull()
                         if (downlinkMb != null && uplinkMb != null) {
-                            if (downlinkMb > lastDownlinkMb) lastDownlinkChangedAtMs = now
-                            if (uplinkMb > lastUplinkMb) lastUplinkChangedAtMs = now
+                            if (downlinkMb > lastDownlinkMb) {
+                                lastDownlinkChangedAtMs = now
+                                lastDownlinkBaselineUpMb = uplinkMb
+                                uplinkWithoutDownlinkSinceMs = 0L
+                            }
+                            if (uplinkMb > lastUplinkMb) {
+                                lastUplinkChangedAtMs = now
+                                if (uplinkMb - lastDownlinkBaselineUpMb >= SILENT_DEGRADATION_MIN_UPLINK_DELTA_MB &&
+                                    uplinkWithoutDownlinkSinceMs == 0L
+                                ) {
+                                    uplinkWithoutDownlinkSinceMs = now
+                                }
+                            }
                             lastDownlinkMb = downlinkMb
                             lastUplinkMb = uplinkMb
                         }
@@ -1670,6 +1687,10 @@ object TunnelManager {
                     if (workers > 0) {
                         zeroWorkersSince = 0L
                         restartAttempts = 0
+                        val now = System.currentTimeMillis()
+                        if (checkSilentChannelDegradation(now, params)) {
+                            return@launch
+                        }
                     } else if (processStartedAtMs > 0L && System.currentTimeMillis() - processStartedAtMs > 22_000 && lastActiveAtMs == 0L) {
                         com.wdtt.client.detector.WhiteListDetectorManager.invalidateIfStaleForSuspectedBypass()
                         handleCriticalError("Нет ответа от сервера AmneziaWG (${params.peer}) — возможно активен Белый Список. Попробуйте «Обход БС».")
@@ -1723,6 +1744,9 @@ object TunnelManager {
                         reconnectAll("зависшее соединение")
                         return@launch
                     }
+                    if (!ManlCaptchaWebViewManager.isCaptchaPending && checkSilentChannelDegradation(now, params)) {
+                        return@launch
+                    }
                 }
 
                 delay(5_000)
@@ -1745,6 +1769,35 @@ object TunnelManager {
     }
 
     fun hasDownlinkTrafficSince(sinceMs: Long): Boolean = lastDownlinkChangedAtMs >= sinceMs
+
+    fun hasRecentDownlink(maxAgeMs: Long = 8_000L): Boolean =
+        running.value &&
+            activeWorkers.value > 0 &&
+            lastDownlinkChangedAtMs > 0L &&
+            System.currentTimeMillis() - lastDownlinkChangedAtMs <= maxAgeMs
+
+    private fun checkSilentChannelDegradation(now: Long, params: TunnelParams): Boolean {
+        val stalledSince = uplinkWithoutDownlinkSinceMs
+        if (!running.value || isReconnecting.value || transportRestartInProgress) return false
+        if (stalledSince <= 0L || now - stalledSince < SILENT_DEGRADATION_MS) return false
+        if (now - lastStallRecoveryAtMs < SILENT_DEGRADATION_COOLDOWN_MS) return false
+        if (lastUplinkMb - lastDownlinkBaselineUpMb < SILENT_DEGRADATION_MIN_UPLINK_DELTA_MB) return false
+
+        lastStallRecoveryAtMs = now
+        uplinkWithoutDownlinkSinceMs = 0L
+        updateLog(
+            "health_degraded",
+            "⚠ Канал не отвечает на запросы — переключение на рабочий маршрут...",
+            50,
+            true
+        )
+        reconnectAll(
+            reason = "деградация канала",
+            force = true,
+            preserveVpn = !params.isAmneziaWgDirect && !params.isSocksMode
+        )
+        return true
+    }
 
     fun hasHealthyRestartSince(sinceMs: Long, unansweredGraceMs: Long = 10_000L): Boolean {
         val now = System.currentTimeMillis()
@@ -1843,6 +1896,8 @@ object TunnelManager {
         lastDownlinkMb = 0.0
         lastUplinkChangedAtMs = 0L
         lastDownlinkChangedAtMs = 0L
+        lastDownlinkBaselineUpMb = 0.0
+        uplinkWithoutDownlinkSinceMs = 0L
     }
 
     private suspend fun awaitRawTunReady(timeoutMs: Long = 20_000L) {
@@ -2044,8 +2099,10 @@ object TunnelManager {
 
         val paramsSnapshot = currentParams
         val wgHelperSnapshot = wgHelper
+        val prevStopJob = stopJob
         currentParams = null
         stopJob = scope.launch(Dispatchers.IO) {
+            runCatching { prevStopJob?.join() }
             runCatching { stopGoProcessGracefully() }
             if (paramsSnapshot?.isRawTunMode == true || paramsSnapshot?.isAmneziaWgDirect == true) {
                 val ctx = lastContext?.get()

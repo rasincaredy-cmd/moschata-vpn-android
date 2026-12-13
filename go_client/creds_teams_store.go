@@ -48,48 +48,71 @@ func setTeamsCacheFile(path string) {
 	teamsCacheFile = path
 }
 
-// readTeamsStoreLocked: повреждённый или отсутствующий файл — пустой кэш.
+// readTeamsStoreLocked: при повреждении или ошибке чтения основного файла
+// пробует восстановить данные из резервной копии .bak.
 func readTeamsStoreLocked() map[string]teamsStored {
 	entries := map[string]teamsStored{}
 	if teamsCacheFile == "" {
 		return entries
 	}
-	raw, err := os.ReadFile(teamsCacheFile)
-	if err != nil {
-		return entries
+	tryRead := func(path string) (map[string]teamsStored, bool) {
+		raw, err := os.ReadFile(path)
+		if err != nil || len(raw) == 0 {
+			return nil, false
+		}
+		var parsed map[string]teamsStored
+		if err := json.Unmarshal(raw, &parsed); err != nil || parsed == nil {
+			return nil, false
+		}
+		return parsed, true
 	}
-	if err := json.Unmarshal(raw, &entries); err != nil || entries == nil {
-		return map[string]teamsStored{}
+	if parsed, ok := tryRead(teamsCacheFile); ok {
+		if len(parsed) > 0 {
+			return parsed
+		}
+		if bak, bakOK := tryRead(teamsCacheFile + ".bak"); bakOK && len(bak) > 0 {
+			return bak
+		}
+		return parsed
+	}
+	if bak, bakOK := tryRead(teamsCacheFile + ".bak"); bakOK {
+		log.Printf("[VK Teams] Основной кэш повреждён, восстановлено из резервной копии")
+		return bak
 	}
 	return entries
+}
+
+func writeFileAtomic(path string, data []byte) error {
+	tmp, err := os.CreateTemp(filepath.Dir(path), "teams-*.tmp")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	_, err = tmp.Write(data)
+	if closeErr := tmp.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), path)
 }
 
 func writeTeamsStoreLocked(entries map[string]teamsStored) {
 	if teamsCacheFile == "" {
 		return
 	}
-	err := func() error {
-		raw, err := json.Marshal(entries)
-		if err != nil {
-			return err
-		}
-		// Временный файл + rename: пинг и диагностика — отдельные процессы.
-		tmp, err := os.CreateTemp(filepath.Dir(teamsCacheFile), "teams-*.tmp")
-		if err != nil {
-			return err
-		}
-		defer os.Remove(tmp.Name())
-		_, err = tmp.Write(raw)
-		if closeErr := tmp.Close(); err == nil {
-			err = closeErr
-		}
-		if err != nil {
-			return err
-		}
-		return os.Rename(tmp.Name(), teamsCacheFile)
-	}()
+	raw, err := json.Marshal(entries)
 	if err != nil {
 		log.Printf("[VK Teams] Кэш кредов не сохранён: %v", err)
+		return
+	}
+	if err := writeFileAtomic(teamsCacheFile, raw); err != nil {
+		log.Printf("[VK Teams] Кэш кредов не сохранён: %v", err)
+		return
+	}
+	if len(entries) > 0 {
+		_ = writeFileAtomic(teamsCacheFile+".bak", raw)
 	}
 }
 
@@ -119,6 +142,9 @@ func loadTeamsStored(cacheID int, now time.Time) (TurnCredentials, bool) {
 }
 
 func saveTeamsStored(cacheID int, creds TurnCredentials) {
+	if creds.Username == "" || creds.Password == "" || len(creds.ServerAddrs) == 0 {
+		return
+	}
 	teamsStoreMu.Lock()
 	defer teamsStoreMu.Unlock()
 	entries := readTeamsStoreLocked()

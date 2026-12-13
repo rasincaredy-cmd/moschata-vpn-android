@@ -1,9 +1,12 @@
 package com.wdtt.client.ui.dashboard
 
+import android.app.StatusBarManager
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.graphics.drawable.Icon
 import android.net.Uri
 import android.os.Build
 import android.os.PowerManager
@@ -29,6 +32,8 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.wdtt.client.AppLinks
 import com.wdtt.client.BuildConfig
+import com.wdtt.client.QuickToggleTileService
+import com.wdtt.client.R
 import com.wdtt.client.SettingsStore
 import com.wdtt.client.fetchLatestReleaseInfo
 import com.wdtt.client.isNewerVersion
@@ -279,6 +284,53 @@ fun SettingsSheet(
                             contentDescription = null,
                             tint = if (isIgnoringBattery) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error
                         )
+                    }
+
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.3f))
+
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    try {
+                                        val sbm = context.getSystemService(StatusBarManager::class.java)
+                                        sbm?.requestAddTileService(
+                                            ComponentName(context, QuickToggleTileService::class.java),
+                                            "Moschata VPN",
+                                            Icon.createWithResource(context, R.drawable.ic_qs_tile_moschata),
+                                            context.mainExecutor
+                                        ) { resultCode ->
+                                            val msg = when (resultCode) {
+                                                StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ADDED ->
+                                                    "Плитка добавлена в быстрые настройки"
+                                                StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ALREADY_ADDED ->
+                                                    "Плитка уже в шторке"
+                                                StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_NOT_ADDED ->
+                                                    "Добавление плитки отменено"
+                                                else -> "Не удалось добавить плитку"
+                                            }
+                                            Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                                        }
+                                    } catch (_: Exception) {}
+                                },
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                                Text("Плитка в быстрых настройках", style = MaterialTheme.typography.bodyMedium)
+                                Text(
+                                    text = "Добавить переключатель Moschata VPN в шторку в одно нажатие",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Icon(
+                                Icons.Filled.Tune,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                        }
                     }
 
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.3f))

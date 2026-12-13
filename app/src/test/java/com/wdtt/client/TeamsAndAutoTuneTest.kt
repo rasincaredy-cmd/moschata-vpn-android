@@ -42,4 +42,30 @@ class TeamsAndAutoTuneTest {
         assertTrue(TunnelManager.requiresVkAccountLogin("account"))
         assertTrue(TunnelManager.requiresVkAccountLogin("Account"))
     }
+
+    @Test
+    fun diagnosticReportMasksServerIps() {
+        val state = DiagnosticsState(
+            runId = 1L,
+            mode = "raw",
+            startedAtMs = 1_700_000_000_000L,
+            finishedAtMs = 1_700_000_001_000L,
+            steps = listOf(
+                DiagStep("server", "Ответ сервера", DiagStepState.FAIL, "Нет ответа от 201.58.186.66:56003")
+            ),
+            verdict = DiagVerdict(
+                code = "no_reply",
+                severity = DiagSeverity.ERROR,
+                title = "Сервер не отвечает",
+                text = "Узел 201.58.186.66 недоступен",
+                actions = emptyList(),
+                facts = mapOf("server" to "201.58.186.66:56003", "turn" to "195.211.10.5:3478")
+            )
+        )
+        val report = ConnectionDiagnostics.reportText(state)
+        assertFalse(report.contains("201.58.186.66"))
+        assertFalse(report.contains("195.211.10.5"))
+        assertTrue(report.contains("201.***.***.66:56003"))
+        assertTrue(report.contains("195.***.***.5:3478"))
+    }
 }

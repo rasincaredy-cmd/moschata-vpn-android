@@ -158,14 +158,20 @@ object ConnectionDiagnostics {
         }
     }
 
-    /** Отчёт для «Скопировать» — его можно смело отправлять в чат. */
+    private val ipv4Regex = Regex("""\b(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\b""")
+
+    /** Маскирует IP-адреса в тексте отчёта для безопасной отправки в поддержку. */
+    fun maskSensitiveText(text: String): String =
+        ipv4Regex.replace(text) { m -> "${m.groupValues[1]}.***.***.${m.groupValues[4]}" }
+
+    /** Отчёт для «Скопировать» — адреса серверов замаскированы для безопасной отправки в чат. */
     fun reportText(state: DiagnosticsState): String = buildString {
         val time = SimpleDateFormat("dd.MM.yyyy HH:mm:ss", Locale.getDefault())
             .format(Date(if (state.finishedAtMs > 0) state.finishedAtMs else state.startedAtMs))
-        appendLine("Moschata VPN — проверка соединения ($time)")
+        appendLine("Moschata VPN v${BuildConfig.VERSION_NAME} — проверка соединения ($time)")
         state.verdict?.let {
             appendLine("Итог: ${it.title} [${it.code}]")
-            appendLine(it.text)
+            appendLine(maskSensitiveText(it.text))
         }
         appendLine()
         state.steps.forEach { step ->
@@ -176,12 +182,12 @@ object ConnectionDiagnostics {
                 DiagStepState.SKIP -> "–"
                 DiagStepState.RUNNING -> "…"
             }
-            appendLine("$mark ${step.title}: ${step.text}")
+            appendLine("$mark ${step.title}: ${maskSensitiveText(step.text)}")
         }
         val rows = factRows(state.verdict, state.mode)
         if (rows.isNotEmpty()) {
             appendLine()
-            rows.forEach { (k, v) -> appendLine("$k: $v") }
+            rows.forEach { (k, v) -> appendLine("$k: ${maskSensitiveText(v)}") }
         }
     }.trimEnd()
 }

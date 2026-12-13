@@ -205,3 +205,56 @@ func TestTURNOverTCPRelaysData(t *testing.T) {
 		t.Fatalf("echo = %q, want %q", buf[:n], msg)
 	}
 }
+
+func TestSpreadTurnEntriesBySubnet(t *testing.T) {
+	entries := []string{
+		"195.211.10.1:3478",
+		"195.211.10.2:3478",
+		"195.211.10.3:3478",
+		"185.16.20.1:3478",
+		"185.16.20.2:3478",
+		"95.142.30.1:3478",
+	}
+	got := spreadTurnEntriesBySubnet(entries)
+	want := []string{
+		"195.211.10.1:3478",
+		"185.16.20.1:3478",
+		"95.142.30.1:3478",
+		"195.211.10.2:3478",
+		"185.16.20.2:3478",
+		"195.211.10.3:3478",
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+}
+
+func TestSelectTurnTargetSkipsCoolingEndpoint(t *testing.T) {
+	turnHealth.reset()
+	t.Cleanup(turnHealth.reset)
+
+	entries := []string{"1.1.1.1:3478", "2.2.2.2:3478", "3.3.3.3:3478"}
+	turnHealth.markFailed("1.1.1.1:3478", time.Now())
+
+	got, err := selectTurnTarget(&TurnParams{}, entries, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Addr != "2.2.2.2:3478" {
+		t.Fatalf("got %q, want 2.2.2.2:3478 when 1.1.1.1 is cooling down", got.Addr)
+	}
+
+	// Если остывают все адреса — выбирается тот, у которого остывание истекает раньше.
+	now := time.Now()
+	turnHealth.markFailed("1.1.1.1:3478", now.Add(-30*time.Second))
+	turnHealth.markFailed("2.2.2.2:3478", now.Add(-5*time.Second))
+	turnHealth.markFailed("3.3.3.3:3478", now)
+
+	got, err = selectTurnTarget(&TurnParams{}, entries, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Addr != "1.1.1.1:3478" {
+		t.Fatalf("got %q, want earliest-expiring 1.1.1.1:3478", got.Addr)
+	}
+}

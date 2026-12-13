@@ -51,10 +51,15 @@ type obfsDirectConn struct {
 	cfg        *ObfsConfig
 	writeState *ObfsState
 	replay     replayWindow
+	wire       []byte
 }
 
 func (c *obfsDirectConn) Read(b []byte) (int, error) {
-	wire := make([]byte, len(b)+128)
+	need := len(b) + 128
+	if cap(c.wire) < need {
+		c.wire = make([]byte, need)
+	}
+	wire := c.wire[:need]
 	for {
 		n, _, err := c.relay.ReadFrom(wire)
 		if err != nil {
@@ -145,13 +150,31 @@ func RunSession(
 	stats *Stats,
 	allocateGate <-chan time.Time,
 ) (bool, error) {
+	return RunSessionWithAttempt(ctx, tp, peer, d, localPort, getConfig, configCh, sessionID, 0, creds, deviceID, password, stats, allocateGate)
+}
+
+func RunSessionWithAttempt(
+	ctx context.Context,
+	tp *TurnParams,
+	peer *net.UDPAddr,
+	d *Dispatcher,
+	localPort string,
+	getConfig bool,
+	configCh chan<- string,
+	sessionID int,
+	attempt int,
+	creds *Credentials,
+	deviceID, password string,
+	stats *Stats,
+	allocateGate <-chan time.Time,
+) (bool, error) {
 	configDelivered := false
 	var firstWrapUp uint32
 	var firstWrapDown uint32
 	var firstWireWrite uint32
 	var firstWireRead uint32
 
-	target, err := selectTurnTarget(tp, creds.TurnURLs, sessionID)
+	target, err := selectTurnTarget(tp, creds.TurnURLs, sessionID+attempt)
 	if err != nil {
 		return false, err
 	}
@@ -159,6 +182,9 @@ func RunSession(
 
 	turnConn, turnConnCloser, err := dialTURNConn(ctx, target)
 	if err != nil {
+		if ctx.Err() == nil {
+			turnHealth.markFailed(turnAddr, time.Now())
+		}
 		return false, err
 	}
 	defer turnConnCloser.Close()
@@ -193,6 +219,9 @@ func RunSession(
 	defer tc.Close()
 
 	if err = tc.Listen(); err != nil {
+		if ctx.Err() == nil {
+			turnHealth.markFailed(turnAddr, time.Now())
+		}
 		return false, fmt.Errorf("TURN Listen: %w", err)
 	}
 
@@ -220,6 +249,9 @@ func RunSession(
 		errStr := err.Error()
 		if strings.Contains(errStr, "Quota") || strings.Contains(errStr, "486") {
 			return false, fmt.Errorf("TURN квота: %w", err)
+		}
+		if ctx.Err() == nil {
+			turnHealth.markFailed(turnAddr, time.Now())
 		}
 		return false, fmt.Errorf("TURN Allocate: %w", err)
 	}
@@ -414,6 +446,9 @@ func RunSession(
 
 		if err != nil {
 			dtlsConn.Close()
+			if sessCtx.Err() == nil {
+				turnHealth.markFailed(turnAddr, time.Now())
+			}
 			if useWrap {
 				errStr := strings.ToLower(err.Error())
 				if strings.Contains(errStr, "deadline") || strings.Contains(errStr, "timeout") {
@@ -479,6 +514,7 @@ func RunSession(
 	}
 
 	log.Printf("[ВОРКЕР #%d] [READY] Поток работает: TURN %s (relay %s) → сервер %s", sessionID, turnAddr, relay.LocalAddr(), peer)
+	turnHealth.markHealthy(turnAddr)
 	if getVkAuthMode() == vkAuthModeTeams {
 		confirmTeamsStored(getCacheID(creds.CacheStreamID))
 	}
@@ -541,7 +577,8 @@ func RunSession(
 			case now := <-t.C:
 				st := planner.step(now, lowPowerMode.Load())
 				if st.dead {
-					log.Printf("[ВОРКЕР #%d] Сервер %s молчит %d с, переподключаю поток", sessionID, peer, int(st.silent.Seconds()))
+					log.Printf("[ВОРКЕР #%d] Сервер %s молчит %d с, переподключаю поток (TURN %s)", sessionID, peer, int(st.silent.Seconds()), turnAddr)
+					turnHealth.markFailed(turnAddr, time.Now())
 					select {
 					case sessionErrCh <- fmt.Errorf("поток не отвечает %d с", int(st.silent.Seconds())):
 					default:
@@ -658,9 +695,11 @@ func RunSession(
 			// Ответ сервера на keepalive — пульс для проверки живости.
 			if n == 1 && b[0] == keepaliveByte {
 				liveness.notePong(time.Now())
+				turnHealth.markHealthy(turnAddr)
 				continue
 			}
 			liveness.noteRx(time.Now())
+			turnHealth.markHealthy(turnAddr)
 
 			if atomic.CompareAndSwapUint32(&firstWireRead, 0, 1) {
 				log.Printf("[ВОРКЕР #%d] Первый пакет от сервера (%d байт)", sessionID, n)

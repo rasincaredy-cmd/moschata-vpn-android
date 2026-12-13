@@ -49,6 +49,7 @@ class TunnelService : Service() {
     private val activeNetworks = mutableSetOf<Network>()
     private val networkFingerprints = mutableMapOf<Network, String>()
     private var lastUnderlyingFingerprint = ""
+    private var lastStableUnderlyingTransport = ""
     private var isTunnelPaused = false
     private var recoveringFromNetworkLoss = false
     private var lastVpnReconnectAttemptMs = 0L
@@ -403,6 +404,7 @@ class TunnelService : Service() {
             
         connectivityManager?.registerNetworkCallback(request, networkCallback!!)
         wasOnWifi = isUnderlyingWifiPresent()
+        lastStableUnderlyingTransport = activeUnderlyingTransportCategory()
     }
 
     /**
@@ -512,14 +514,37 @@ class TunnelService : Service() {
         }
     }
 
+    private fun activeUnderlyingTransportCategory(): String {
+        val cm = connectivityManager ?: return ""
+        val categories = activeNetworks.mapNotNull { network ->
+            val caps = cm.getNetworkCapabilities(network) ?: return@mapNotNull null
+            if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) return@mapNotNull null
+            when {
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "wifi"
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "eth"
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "cell"
+                else -> "other"
+            }
+        }.toSortedSet()
+        return categories.joinToString("+")
+    }
+
     private fun scheduleNetworkRecovery() {
         networkRecoveryJob?.cancel()
         networkRecoveryJob = TunnelManager.scope.launch {
             if (!TunnelManager.running.value || isTunnelPaused) return@launch
-            TunnelManager.addNetworkLog("[СЕТЬ] Сеть изменилась. Ждём стабилизации и переподключаемся.")
+            TunnelManager.addNetworkLog("[СЕТЬ] Сеть изменилась. Ждём стабилизации…")
             delay(4_000)
             if (!TunnelManager.running.value || isTunnelPaused ||
                 System.currentTimeMillis() < wakeGraceUntilMs || !hasValidatedUnderlyingNetwork()) return@launch
+            val currentCategory = activeUnderlyingTransportCategory()
+            if (lastStableUnderlyingTransport.isNotEmpty() &&
+                currentCategory == lastStableUnderlyingTransport &&
+                TunnelManager.hasRecentDownlink(8_000L)
+            ) {
+                TunnelManager.addNetworkLog("[СЕТЬ] Канал связи не изменился, туннель продолжает работу.")
+                return@launch
+            }
             performNetworkRecovery("смена сети")
         }
     }
@@ -527,6 +552,7 @@ class TunnelService : Service() {
     private suspend fun performNetworkRecovery(reason: String) {
         if (!TunnelManager.running.value || isTunnelPaused || !hasValidatedUnderlyingNetwork()) return
         lastNetworkRecoveryAttemptMs = System.currentTimeMillis()
+        lastStableUnderlyingTransport = activeUnderlyingTransportCategory()
         updateNotification("Переподключение...")
         TunnelManager.addNetworkLog("[СЕТЬ] Пересоздаём VPN и транспорт для новой сети.")
         TunnelManager.reconnectAll(reason, force = true)

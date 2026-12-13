@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/pion/turn/v5"
@@ -22,9 +23,60 @@ const (
 	turnTransportUDP = "udp"
 	turnTransportTCP = "tcp"
 
-	defaultTURNPort = "3478"
-	turnDialTimeout = 10 * time.Second
+	defaultTURNPort      = "3478"
+	turnDialTimeout      = 10 * time.Second
+	turnEndpointCooldown = 45 * time.Second
 )
+
+// turnEndpointHealth отслеживает временно деградировавшие TURN-релеи,
+// чтобы при переподключении воркер не бился в один и тот же проблемный узел.
+type turnEndpointHealth struct {
+	mu       sync.Mutex
+	failures map[string]time.Time
+}
+
+var turnHealth = &turnEndpointHealth{
+	failures: make(map[string]time.Time),
+}
+
+func (h *turnEndpointHealth) markFailed(addr string, now time.Time) {
+	if addr == "" {
+		return
+	}
+	h.mu.Lock()
+	h.failures[addr] = now.Add(turnEndpointCooldown)
+	h.mu.Unlock()
+}
+
+func (h *turnEndpointHealth) markHealthy(addr string) {
+	if addr == "" {
+		return
+	}
+	h.mu.Lock()
+	delete(h.failures, addr)
+	h.mu.Unlock()
+}
+
+func (h *turnEndpointHealth) cooldownUntil(addr string, now time.Time) (time.Time, bool) {
+	if addr == "" {
+		return time.Time{}, false
+	}
+	h.mu.Lock()
+	until, ok := h.failures[addr]
+	if ok && !now.Before(until) {
+		delete(h.failures, addr)
+		ok = false
+		until = time.Time{}
+	}
+	h.mu.Unlock()
+	return until, ok
+}
+
+func (h *turnEndpointHealth) reset() {
+	h.mu.Lock()
+	clear(h.failures)
+	h.mu.Unlock()
+}
 
 func normalizeTurnTransport(s string) string {
 	if strings.EqualFold(strings.TrimSpace(s), turnTransportTCP) {
@@ -85,7 +137,58 @@ type turnTarget struct {
 	Transport string
 }
 
-// selectTurnTarget выбирает TURN-адрес для сессии idx: адреса VK по кругу.
+// turnSegmentKey возвращает ключ сетевого сегмента (/24 для IPv4, /48 для IPv6
+// или домен), чтобы распределять воркеры по разным сегментам сети.
+func turnSegmentKey(entry string) string {
+	host, _, err := splitHostPortDefault(entry, defaultTURNPort)
+	if err != nil {
+		return entry
+	}
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return strings.ToLower(host)
+	}
+	if v4 := ip.To4(); v4 != nil {
+		return fmt.Sprintf("%d.%d.%d", v4[0], v4[1], v4[2])
+	}
+	v6 := ip.To16()
+	return fmt.Sprintf("%02x%02x:%02x%02x:%02x%02x", v6[0], v6[1], v6[2], v6[3], v6[4], v6[5])
+}
+
+// spreadTurnEntriesBySubnet перемешивает TURN-адреса по разным сетевым сегментам
+// в round-robin порядке, сохраняя исходный порядок внутри каждого сегмента.
+func spreadTurnEntriesBySubnet(entries []string) []string {
+	if len(entries) <= 2 {
+		return entries
+	}
+	var segmentOrder []string
+	buckets := make(map[string][]string)
+	for _, entry := range entries {
+		seg := turnSegmentKey(entry)
+		if _, exists := buckets[seg]; !exists {
+			segmentOrder = append(segmentOrder, seg)
+		}
+		buckets[seg] = append(buckets[seg], entry)
+	}
+	if len(segmentOrder) <= 1 {
+		return entries
+	}
+	out := make([]string, 0, len(entries))
+	for len(out) < len(entries) {
+		for _, seg := range segmentOrder {
+			q := buckets[seg]
+			if len(q) == 0 {
+				continue
+			}
+			out = append(out, q[0])
+			buckets[seg] = q[1:]
+		}
+	}
+	return out
+}
+
+// selectTurnTarget выбирает TURN-адрес для сессии idx: адреса распределяются по
+// разным сетевым сегментам и обходят временно деградировавшие релеи.
 // Свои адреса (tp.Hosts) заменяют хост VK, тоже по кругу между сессиями;
 // порт из своего адреса важнее -port, а -port важнее порта VK.
 func selectTurnTarget(tp *TurnParams, entries []string, idx int) (turnTarget, error) {
@@ -95,28 +198,60 @@ func selectTurnTarget(tp *TurnParams, entries []string, idx int) (turnTarget, er
 	if idx < 0 {
 		idx = -idx
 	}
-	entry := entries[idx%len(entries)]
-	host, port, err := splitHostPortDefault(entry, defaultTURNPort)
-	if err != nil {
-		return turnTarget{}, fmt.Errorf("разбор TURN URL %q: %w", entry, err)
+
+	spreadEntries := spreadTurnEntriesBySubnet(entries)
+	spreadHosts := spreadTurnEntriesBySubnet(tp.Hosts)
+	candidatesCount := len(spreadEntries)
+	if len(spreadHosts) > candidatesCount {
+		candidatesCount = len(spreadHosts)
 	}
-	if tp.Port != "" {
-		port = tp.Port
-	}
-	if len(tp.Hosts) > 0 {
-		h, p, err := splitHostPortDefault(tp.Hosts[idx%len(tp.Hosts)], "")
+
+	buildCandidate := func(pos int) (turnTarget, error) {
+		entry := spreadEntries[pos%len(spreadEntries)]
+		host, port, err := splitHostPortDefault(entry, defaultTURNPort)
 		if err != nil {
-			return turnTarget{}, fmt.Errorf("свой TURN-адрес: %w", err)
+			return turnTarget{}, fmt.Errorf("разбор TURN URL %q: %w", entry, err)
 		}
-		host = h
-		if p != "" {
-			port = p
+		if tp.Port != "" {
+			port = tp.Port
+		}
+		if len(spreadHosts) > 0 {
+			h, p, err := splitHostPortDefault(spreadHosts[pos%len(spreadHosts)], "")
+			if err != nil {
+				return turnTarget{}, fmt.Errorf("свой TURN-адрес: %w", err)
+			}
+			host = h
+			if p != "" {
+				port = p
+			}
+		}
+		return turnTarget{
+			Addr:      net.JoinHostPort(host, port),
+			Transport: normalizeTurnTransport(tp.Transport),
+		}, nil
+	}
+
+	now := time.Now()
+	var fallback turnTarget
+	var earliestUntil time.Time
+	hasFallback := false
+
+	for offset := 0; offset < candidatesCount; offset++ {
+		cand, err := buildCandidate(idx + offset)
+		if err != nil {
+			return turnTarget{}, err
+		}
+		until, cooling := turnHealth.cooldownUntil(cand.Addr, now)
+		if !cooling {
+			return cand, nil
+		}
+		if !hasFallback || until.Before(earliestUntil) {
+			fallback = cand
+			earliestUntil = until
+			hasFallback = true
 		}
 	}
-	return turnTarget{
-		Addr:      net.JoinHostPort(host, port),
-		Transport: normalizeTurnTransport(tp.Transport),
-	}, nil
+	return fallback, nil
 }
 
 // connectedUDPConn — обёртка для connected UDP socket → PacketConn

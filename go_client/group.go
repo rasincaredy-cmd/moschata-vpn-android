@@ -251,8 +251,8 @@ func WorkerGroup(
 				credsMu.RUnlock()
 
 				sessStarted := time.Now()
-				configDelivered, sessErr := RunSession(ctx, tp, peer, d, localPort,
-					getConf, cc, wid, &credsSnapshot, deviceID, password, stats, allocateTicker.C)
+				configDelivered, sessErr := RunSessionWithAttempt(ctx, tp, peer, d, localPort,
+					getConf, cc, wid, attempt, &credsSnapshot, deviceID, password, stats, allocateTicker.C)
 
 				quotaRetry := false
 				fastRetry := false
