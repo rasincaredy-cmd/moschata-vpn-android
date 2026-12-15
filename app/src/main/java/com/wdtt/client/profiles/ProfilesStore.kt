@@ -578,5 +578,6 @@ class ProfilesStore(context: Context) {
         settings.saveActiveProtocolType(p.protocolType)
         settings.saveWireguardConfig(p.wireguardConfig)
         settings.saveCurrentProfile(p.id, p.name)
+        com.wdtt.client.TunnelWidgetProvider.syncSelection(context, p.protocolType, p.name)
     }
 }

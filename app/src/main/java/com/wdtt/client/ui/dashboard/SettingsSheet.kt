@@ -229,7 +229,7 @@ fun SettingsSheet(
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text("Автообновление подписки", style = MaterialTheme.typography.bodyMedium)
                         Text(
-                            "Автоматически подтягивает новый адрес сервера при запуске или сбое подключения",
+                            "Обновляет серверы и профили при входе или по расписанию",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -241,6 +241,7 @@ fun SettingsSheet(
                         ) {
                             listOf(
                                 SettingsStore.SUB_AUTO_REFRESH_EVERY_OPEN to "При входе",
+                                6 to "6 ч",
                                 12 to "12 ч",
                                 24 to "24 ч",
                                 SettingsStore.SUB_AUTO_REFRESH_NEVER to "Выкл"

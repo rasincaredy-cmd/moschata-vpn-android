@@ -174,12 +174,28 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private var lastOpenSubRefreshAtMs: Long = 0L
+
     override fun onStart() {
         super.onStart()
         activeActivities++
         currentActivity = this
         ManlCaptchaWebViewManager.checkAndShowPendingCaptcha(this)
         VkAuthWebViewManager.checkAndShowPendingAuth(this)
+
+        val now = System.currentTimeMillis()
+        if (now - lastOpenSubRefreshAtMs >= 15_000L &&
+            !TunnelManager.running.value &&
+            !TunnelManager.isConnecting.value
+        ) {
+            lastOpenSubRefreshAtMs = now
+            lifecycleScope.launch {
+                runCatching {
+                    val intervalHours = SettingsStore(applicationContext).subscriptionAutoRefreshHours.first()
+                    ProfilesStore(applicationContext).autoRefreshSubscriptionsIfDue(intervalHours)
+                }
+            }
+        }
     }
 
     override fun onStop() {
@@ -238,15 +254,7 @@ class MainActivity : ComponentActivity() {
                 } catch (_: Exception) {}
             }
 
-            // Тихое автообновление подписок (по умолчанию раз в 12 часов при открытии)
-            LaunchedEffect(Unit) {
-                try {
-                    if (!TunnelManager.running.value && !TunnelManager.isConnecting.value) {
-                        val intervalHours = settingsStore.subscriptionAutoRefreshHours.first()
-                        ProfilesStore(applicationContext).autoRefreshSubscriptionsIfDue(intervalHours)
-                    }
-                } catch (_: Exception) {}
-            }
+            // Тихое автообновление подписок выполняется в onStart() (по умолчанию при каждом входе).
 
             // Если подключение оборвалось с ошибкой (например, сменился IP сервера) —
             // пробуем тихо подтянуть свежую подписку из Yandex Cloud (не чаще раза в 10 минут).

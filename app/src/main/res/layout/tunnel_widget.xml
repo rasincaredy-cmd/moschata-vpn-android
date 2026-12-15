@@ -6,21 +6,21 @@
     android:background="@drawable/tunnel_widget_background"
     android:gravity="center_vertical"
     android:orientation="horizontal"
-    android:paddingStart="14dp"
+    android:paddingStart="12dp"
     android:paddingEnd="10dp"
-    android:paddingTop="3dp"
-    android:paddingBottom="3dp">
+    android:paddingTop="4dp"
+    android:paddingBottom="4dp">
 
-    <!-- Glowing Status Indicator Dot -->
+    <!-- Status Indicator Dot -->
     <ImageView
         android:id="@+id/widget_status_dot"
-        android:layout_width="10dp"
-        android:layout_height="10dp"
-        android:layout_marginEnd="10dp"
-        android:src="@drawable/widget_dot_gray"
-        android:contentDescription="Status Dot" />
+        android:layout_width="9dp"
+        android:layout_height="9dp"
+        android:layout_marginEnd="8dp"
+        android:contentDescription="Status Dot"
+        android:src="@drawable/widget_dot_gray" />
 
-    <!-- Connection Info (Status & Speed) -->
+    <!-- Connection Info (Status & Profile/Speed) -->
     <LinearLayout
         android:layout_width="0dp"
         android:layout_height="wrap_content"
@@ -31,25 +31,68 @@
             android:id="@+id/widget_status_title"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:text="Moschata VPN: Отключен"
-            android:textColor="#FFFFFF"
-            android:textSize="12sp"
-            android:textStyle="bold"
+            android:ellipsize="end"
             android:includeFontPadding="false"
             android:maxLines="1"
-            android:ellipsize="end" />
+            android:text="Moschata: Отключен"
+            android:textColor="#FFFFFF"
+            android:textSize="12sp"
+            android:textStyle="bold" />
 
         <TextView
             android:id="@+id/widget_stats_text"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:layout_marginTop="2dp"
-            android:text="Нажмите для подключения"
-            android:textColor="#B3FFFFFF"
-            android:textSize="11sp"
+            android:ellipsize="end"
             android:includeFontPadding="false"
             android:maxLines="1"
-            android:ellipsize="end" />
+            android:text="Обход БС"
+            android:textColor="#B3FFFFFF"
+            android:textSize="11sp" />
+    </LinearLayout>
+
+    <!-- Mode Switch Pills: Bypass vs Regular VPN -->
+    <LinearLayout
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_marginStart="6dp"
+        android:layout_marginEnd="6dp"
+        android:gravity="center_vertical"
+        android:orientation="horizontal">
+
+        <TextView
+            android:id="@+id/widget_mode_bypass"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:background="@drawable/widget_mode_pill_selected"
+            android:includeFontPadding="false"
+            android:maxLines="1"
+            android:paddingStart="8dp"
+            android:paddingTop="5dp"
+            android:paddingEnd="8dp"
+            android:paddingBottom="5dp"
+            android:text="Обход"
+            android:textColor="#FFFFFF"
+            android:textSize="11sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:id="@+id/widget_mode_vpn"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="4dp"
+            android:background="@drawable/widget_mode_pill_idle"
+            android:includeFontPadding="false"
+            android:maxLines="1"
+            android:paddingStart="8dp"
+            android:paddingTop="5dp"
+            android:paddingEnd="8dp"
+            android:paddingBottom="5dp"
+            android:text="VPN"
+            android:textColor="#99FFFFFF"
+            android:textSize="11sp"
+            android:textStyle="bold" />
     </LinearLayout>
 
     <!-- Connect/Disconnect Action Button -->
@@ -57,10 +100,10 @@
         android:id="@+id/widget_toggle_button"
         android:layout_width="34dp"
         android:layout_height="34dp"
-        android:padding="5dp"
         android:background="?android:attr/selectableItemBackgroundBorderless"
+        android:contentDescription="Connect Button"
+        android:padding="5dp"
         android:src="@android:drawable/ic_media_play"
-        android:tint="#3DDC84"
-        android:contentDescription="Connect Button" />
+        android:tint="#3DDC84" />
 
 </LinearLayout>

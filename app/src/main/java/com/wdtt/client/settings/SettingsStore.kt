@@ -220,7 +220,7 @@ class SettingsStore(context: Context) {
 
         const val SUB_AUTO_REFRESH_NEVER = -1
         const val SUB_AUTO_REFRESH_EVERY_OPEN = 0
-        const val DEFAULT_SUB_AUTO_REFRESH_HOURS = 12
+        const val DEFAULT_SUB_AUTO_REFRESH_HOURS = SUB_AUTO_REFRESH_EVERY_OPEN
         const val DEFAULT_SOCKS_PORT = 1080
         const val CONNECTION_MODE_VPN = "vpn"
         const val CONNECTION_MODE_SOCKS = "socks"
