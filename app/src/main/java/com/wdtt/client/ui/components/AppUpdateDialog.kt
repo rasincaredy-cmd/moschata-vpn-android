@@ -44,7 +44,6 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.wdtt.client.AppReleaseInfo
-import com.wdtt.client.RemoteVersionSource
 
 @Composable
 fun AppUpdateDialog(
@@ -52,18 +51,12 @@ fun AppUpdateDialog(
     onPostpone: () -> Unit,
     onUpdate: () -> Unit
 ) {
-    val isTagOnly = release.source == RemoteVersionSource.Tag
-    val title = if (isTagOnly) "Найден новый tag" else "Доступно обновление"
-    
     var downloadState by remember { mutableStateOf<DownloadState>(DownloadState.Idle) }
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
-    
-    val description = if (isTagOnly) {
-        "На GitHub обнаружен более новый tag ${release.versionTag}. Похоже, опубликованный release ещё не догнал его."
-    } else {
-        "Вышла новая версия приложения ${release.versionTag}. Можно скачать и установить обновление автоматически."
-    }
+
+    val title = "Доступно обновление"
+    val description = "Вышла новая версия приложения ${release.versionTag}. Можно скачать и установить обновление прямо сейчас."
 
     Dialog(
         onDismissRequest = onPostpone,
@@ -161,10 +154,11 @@ fun AppUpdateDialog(
         
                             Button(
                                 onClick = {
-                                    if (release.downloadUrl != null && !isTagOnly) {
+                                    val url = release.downloadUrl?.takeIf { it.isNotBlank() }
+                                    if (url != null) {
                                         scope.launch {
                                             withContext(Dispatchers.IO) {
-                                                downloadUpdate(context, release.downloadUrl, release.versionTag).collect { newState ->
+                                                downloadUpdate(context, url, release.versionTag).collect { newState ->
                                                     withContext(Dispatchers.Main) {
                                                         downloadState = newState
                                                         if (newState is DownloadState.Finished) {
@@ -176,7 +170,7 @@ fun AppUpdateDialog(
                                             }
                                         }
                                     } else {
-                                        onUpdate() // Fallback to browser
+                                        onUpdate()
                                     }
                                 },
                                 modifier = Modifier
@@ -184,7 +178,7 @@ fun AppUpdateDialog(
                                     .height(50.dp),
                                 shape = RoundedCornerShape(22.dp)
                             ) {
-                                Text(if (release.downloadUrl != null && !isTagOnly) "Скачать" else "В браузере", fontWeight = FontWeight.Bold)
+                                Text(if (!release.downloadUrl.isNullOrBlank()) "Скачать" else "Открыть", fontWeight = FontWeight.Bold)
                             }
                         }
                     }

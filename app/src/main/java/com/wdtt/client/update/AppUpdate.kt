@@ -62,36 +62,34 @@ suspend fun fetchLatestReleaseInfo(
 ): AppReleaseInfo? = withContext(Dispatchers.IO) {
     // Быстрое РФ-зеркало в Yandex Cloud работает даже при Белом Списке и без лимитов API.
     val s3Release = fetchReleaseFromS3Mirror(includePrerelease)
+        ?.takeIf { it.isDownloadable() }
 
-    // Параллельно / запасным путём проверяем GitHub (если на нём вышел ещё более свежий релиз).
+    // Параллельно / запасным путём проверяем GitHub (если на нём вышел ещё более свежий релиз с APK).
     var githubRelease = fetchReleaseFromLatestEndpoint(includePrerelease)
         ?: fetchLatestReleaseFromList(includePrerelease)
         ?: fetchReleaseFromLatestWebRedirect(includePrerelease)
 
-    if (githubRelease != null &&
-        githubRelease.source == RemoteVersionSource.Release &&
-        githubRelease.downloadUrl.isNullOrBlank()
-    ) {
-        githubRelease = enrichReleaseWithAssets(githubRelease) ?: githubRelease
+    if (githubRelease != null && githubRelease.downloadUrl.isNullOrBlank()) {
+        githubRelease = enrichReleaseWithAssets(githubRelease)
     }
-
-    val latestTag = if (includePrerelease) null else fetchLatestTagFromList()
-    val bestGithub = when {
-        githubRelease == null -> latestTag
-        latestTag == null -> githubRelease
-        isNewerVersion(githubRelease.versionTag, latestTag.versionTag, includePrerelease) -> latestTag
-        else -> githubRelease
+    val validGithub = githubRelease?.takeIf {
+        it.source == RemoteVersionSource.Release && it.isDownloadable()
     }
 
     when {
-        s3Release == null -> bestGithub
-        bestGithub == null -> s3Release
-        isNewerVersion(s3Release.versionTag, bestGithub.versionTag, includePrerelease) -> bestGithub
+        s3Release == null -> validGithub
+        validGithub == null -> s3Release
+        isNewerVersion(s3Release.versionTag, validGithub.versionTag, includePrerelease) -> validGithub
         // Если версии совпадают (или зеркало свежее), берём скачивание из Yandex S3 — оно работает в БС.
         else -> s3Release.copy(
-            releaseNotes = s3Release.releaseNotes.ifBlank { bestGithub.releaseNotes }
+            releaseNotes = s3Release.releaseNotes.ifBlank { validGithub.releaseNotes }
         )
     }
+}
+
+internal fun AppReleaseInfo.isDownloadable(): Boolean {
+    val url = downloadUrl?.trim().orEmpty()
+    return url.isNotBlank() && url.contains(".apk", ignoreCase = true)
 }
 
 fun isNewerVersion(local: String, remote: String, includePrerelease: Boolean = false): Boolean {

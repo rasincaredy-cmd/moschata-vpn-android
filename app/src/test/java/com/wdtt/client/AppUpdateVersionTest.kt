@@ -62,4 +62,28 @@ class AppUpdateVersionTest {
         )
         assertNull(parseApkUrlFromExpandedAssetsHtml("<div>no apk links here</div>"))
     }
+
+    @Test
+    fun testIsDownloadable_requiresApkUrl() {
+        val downloadable = AppReleaseInfo(
+            versionTag = "v1.8.6",
+            releaseUrl = "https://github.com/rasincaredy-cmd/moschata-vpn-android/releases/tag/v1.8.6",
+            source = RemoteVersionSource.Release,
+            downloadUrl = "https://storage.yandexcloud.net/moschata/app/moschata-vpn-1.8.6-arm64-v8a.apk",
+        )
+        assertTrue(downloadable.isDownloadable())
+
+        val tagOnly = AppReleaseInfo(
+            versionTag = "v1.8.6",
+            releaseUrl = "https://github.com/rasincaredy-cmd/moschata-vpn-android/tree/v1.8.6",
+            source = RemoteVersionSource.Tag,
+            downloadUrl = null,
+        )
+        assertFalse(tagOnly.isDownloadable())
+
+        val htmlFallbackOnly = downloadable.copy(
+            downloadUrl = "https://github.com/rasincaredy-cmd/moschata-vpn-android/releases/tag/v1.8.6"
+        )
+        assertFalse(htmlFallbackOnly.isDownloadable())
+    }
 }

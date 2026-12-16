@@ -65,7 +65,9 @@ data class AppItem(
 )
 
 object AppCache {
+    @Volatile
     var cachedList: List<AppItem>? = null
+    val iconCache: MutableMap<String, ImageBitmap?> = HashMap()
 }
 
 private enum class ExceptionsPane { Routes, Apps }
@@ -242,36 +244,53 @@ fun ExceptionsTab() {
             settingsStore.migrateLegacyWhitelistMode()
         }
         isMigrationReady = true
-        if (AppCache.cachedList != null) return@LaunchedEffect
-        isLoading = true
-        withContext(Dispatchers.IO) {
+    }
+
+    LaunchedEffect(pane) {
+        if (pane != ExceptionsPane.Apps && AppCache.cachedList != null) return@LaunchedEffect
+        if (AppCache.cachedList == null) {
+            isLoading = true
+        }
+        val refreshed = withContext(Dispatchers.IO) {
             val list = mutableListOf<AppItem>()
             val pm = context.packageManager
-            pm.getInstalledApplications(PackageManager.GET_META_DATA).forEach { app ->
-                if (app.packageName != context.packageName &&
-                    !app.packageName.contains("vkontakte") &&
-                    !app.packageName.contains("vk.calls")
+            val installed = pm.getInstalledApplications(0)
+            val seenPackages = HashSet<String>(installed.size)
+            installed.forEach { app ->
+                val pkg = app.packageName
+                if (pkg != context.packageName &&
+                    !pkg.contains("vkontakte") &&
+                    !pkg.contains("vk.calls")
                 ) {
+                    seenPackages.add(pkg)
                     val isSystem = (app.flags and android.content.pm.ApplicationInfo.FLAG_SYSTEM) != 0
-                    val drawable = app.loadIcon(pm)
-                    val iconBitmap = if (drawable != null) {
-                        val w = if (drawable.intrinsicWidth > 0) drawable.intrinsicWidth else 128
-                        val h = if (drawable.intrinsicHeight > 0) drawable.intrinsicHeight else 128
-                        runCatching { drawable.toBitmap(w, h).asImageBitmap() }.getOrNull()
-                    } else null
+                    val iconBitmap = if (AppCache.iconCache.containsKey(pkg)) {
+                        AppCache.iconCache[pkg]
+                    } else {
+                        val drawable = runCatching { app.loadIcon(pm) }.getOrNull()
+                        val bmp = if (drawable != null) {
+                            val w = if (drawable.intrinsicWidth > 0) drawable.intrinsicWidth else 128
+                            val h = if (drawable.intrinsicHeight > 0) drawable.intrinsicHeight else 128
+                            runCatching { drawable.toBitmap(w, h).asImageBitmap() }.getOrNull()
+                        } else null
+                        AppCache.iconCache[pkg] = bmp
+                        bmp
+                    }
                     list.add(
                         AppItem(
-                            name = app.loadLabel(pm).toString(),
-                            packageName = app.packageName,
+                            name = runCatching { app.loadLabel(pm).toString() }.getOrDefault(pkg),
+                            packageName = pkg,
                             icon = iconBitmap,
                             isSystem = isSystem
                         )
                     )
                 }
             }
-            appsList = list.sortedBy { it.name.lowercase() }
-            AppCache.cachedList = appsList
+            AppCache.iconCache.keys.retainAll(seenPackages)
+            list.sortedBy { it.name.lowercase(Locale.getDefault()) }
         }
+        appsList = refreshed
+        AppCache.cachedList = refreshed
         isLoading = false
     }
 
