@@ -102,8 +102,7 @@ func WorkerGroup(
 	peer *net.UDPAddr,
 	d *Dispatcher,
 	localPort string,
-	getConfig bool,
-	configCh chan<- string,
+	gate *configGate,
 	workerIDs []int,
 	pauseFlag *int32,
 	deviceID, password string,
@@ -119,11 +118,6 @@ func WorkerGroup(
 		case <-ctx.Done():
 			return
 		}
-	}
-
-	var configSent int32
-	if !getConfig {
-		configSent = 1
 	}
 
 	// Doze-mode пауза
@@ -155,7 +149,6 @@ func WorkerGroup(
 	log.Printf("[ГРУППА #%d] Креды OK, TURN %s, воркеров: %d", groupID, strings.Join(creds.TurnURLs, ", "), len(workerIDs))
 	markDiagCredsReady()
 
-	var configRequestInFlight int32
 	var wg sync.WaitGroup
 	var credsMu sync.RWMutex
 	var refreshMu sync.Mutex
@@ -206,7 +199,7 @@ func WorkerGroup(
 	// он размазывает старт горутин, но не сами ретраи Allocate внутри уже
 	// запущенных). Без этого на нестабильной сети несколько воркеров всё
 	// равно накладываются друг на друга и вместе выжигают VK-квоту (error
-	// 486) быстрее, чем должны. См. RunSession(allocateGate) в session.go и
+	// 486) быстрее, чем должны. См. runSession(allocateGate) в session.go и
 	// комментарий там про free-turn-proxy — тот же приём.
 	allocateTicker := time.NewTicker(allocateGateInterval)
 	defer allocateTicker.Stop()
@@ -227,7 +220,6 @@ func WorkerGroup(
 				}
 			}
 
-			shouldGetConfig := getConfig
 			attempt := 0
 			quotaStreak := 0 // сколько раз подряд VK ответил «квота исчерпана»
 
@@ -236,32 +228,19 @@ func WorkerGroup(
 					return
 				}
 
-				getConf := false
-				if shouldGetConfig && atomic.LoadInt32(&configSent) == 0 {
-					getConf = atomic.CompareAndSwapInt32(&configRequestInFlight, 0, 1)
-				}
-				var cc chan<- string
-				if getConf {
-					cc = configCh
-				}
-
 				credsMu.RLock()
 				credsSnapshot := *creds
 				credsSnapshot.TurnURLs = cloneStringSlice(creds.TurnURLs)
 				credsMu.RUnlock()
 
 				sessStarted := time.Now()
-				configDelivered, sessErr := RunSessionWithAttempt(ctx, tp, peer, d, localPort,
-					getConf, cc, wid, attempt, &credsSnapshot, deviceID, password, stats, allocateTicker.C)
+				sessErr := runSession(ctx, tp, peer, d, localPort,
+					gate, wid, attempt, &credsSnapshot, deviceID, password, stats, allocateTicker.C)
 
 				quotaRetry := false
 				fastRetry := false
-				if getConf {
-					if configDelivered {
-						atomic.StoreInt32(&configSent, 1)
-					} else {
-						atomic.StoreInt32(&configRequestInFlight, 0)
-					}
+				if sessErr == errConfigDenied {
+					return // The requesting worker reports FATAL_AUTH once.
 				}
 
 				if sessErr != nil {

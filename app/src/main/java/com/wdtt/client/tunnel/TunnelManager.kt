@@ -39,7 +39,7 @@ object TunnelManager {
     // 100% защита от утечек: единый управляемый глобальный Scope
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-    private var process: Process? = null
+    @Volatile private var process: Process? = null
     private var readerJob: Job? = null
     private var watchdogJob: Job? = null
     private var detailedLogsJob: Job? = null
@@ -74,8 +74,6 @@ object TunnelManager {
     private val reconnectMutex = Mutex()
     @Volatile private var keepWireGuardOnNextConfig = false
     @Volatile private var preservedWireGuardConfig: String? = null
-    @Volatile
-    private var preserveVpnDuringReconnect = false
 
     private const val STALE_STATS_MS = 90_000L
     private const val HEALTH_CHECK_GRACE_MS = 120_000L
@@ -84,7 +82,7 @@ object TunnelManager {
     private const val SILENT_DEGRADATION_MIN_UPLINK_DELTA_MB = 0.04
     private const val SILENT_DEGRADATION_COOLDOWN_MS = 45_000L
     private var activeHashIndex = 0 // 0: primary, 1: secondary
-    private var currentParams: TunnelParams? = null
+    @Volatile private var currentParams: TunnelParams? = null
     // Имя unix-сокета (без "@") для передачи TUN fd в go_client в режиме rawtun.
     // Генерируется заново на каждый запуск в start(), читается в startLogReader().
     @Volatile
@@ -886,28 +884,14 @@ object TunnelManager {
     /** Вызывается из RawTunVpnService.onRevoke() — система сама отозвала VPN-разрешение. */
     fun onRawTunRevoked() {
         RawTunEngine.onVpnRevoked()
-    }
-
-    private fun handleReconnectFailed(reason: String) {
-        transportRestartInProgress = false
-        isReconnecting.value = false
-        updateLog("reconnect_fail", "❌ Переподключение не удалось: $reason", 99, true)
-        scope.launch(Dispatchers.Main) {
-            wgHelper?.stopTunnel()
-            stop(force = true)
-        }
+        if (isRawTunModeActive()) handleCriticalError("Android отозвал разрешение VPN.")
     }
 
     private fun handleSwitchingStartFailed(reason: String) {
-        if (!preserveVpnDuringReconnect) {
-            handleReconnectFailed(reason)
-            return
-        }
+        if (currentParams == null) return
         transportRestartInProgress = false
         isReconnecting.value = false
-        isConnecting.value = false
-        markRunning(true)
-        updateLog("soft_reconnect_fail", "⚠ Мягкое восстановление не удалось: $reason", 99, true)
+        handleCriticalError("Переподключение не удалось: $reason")
     }
 
     @SuppressLint("StaticFieldLeak")
@@ -915,6 +899,8 @@ object TunnelManager {
         readerJob = scope.launch {
             val observedProcess = process ?: return@launch
             val reader = observedProcess.inputStream.bufferedReader()
+            val startup = TunnelStartup(transportPipelineStep())
+            fun current() = isActive && process === observedProcess && currentParams != null
             var collectingConfig = false
             val configBuilder = StringBuilder()
             var collectingRawConfig = false
@@ -924,6 +910,7 @@ object TunnelManager {
                 var lastResetTime = System.currentTimeMillis()
 
                 reader.forEachLine { line ->
+                    if (!current()) return@forEachLine
                     // Периодический сброс счетчиков ошибок (раз в 60 сек)
                     val now = System.currentTimeMillis()
                     if (now - lastResetTime > 60000) {
@@ -1118,6 +1105,12 @@ object TunnelManager {
                         }
                     }
 
+                    if (lineTrim.startsWith("[CONFIG]")) {
+                        startup.requested(android.os.SystemClock.elapsedRealtime())
+                        updateLog("config_request", "Запрос настроек туннеля…", 1)
+                        return@forEachLine
+                    }
+
                     // 1. Статистика (Обновляемая строка)
                     if (lineTrim.contains("[СТАТИСТИКА]")) {
                         val msg = lineTrim.substringAfter("[СТАТИСТИКА]").trim()
@@ -1129,15 +1122,18 @@ object TunnelManager {
                         if (active > 0) {
                             lastActiveAtMs = now
                             wrapAuthTimeoutCount = 0
-                            // Момент реального подтверждения связи: только сейчас заканчиваем CONNECTING
-                            // и запускаем таймер сессии.
-                            if (isConnecting.value || !running.value) {
-                                isConnecting.value = false
-                                markRunning(true)
-                            }
-                            if (connectionPipeline.value.failed == null) {
-                                finishConnectionPipeline()
-                            }
+                        }
+                        // A relay can be allocated long before Android has a VPN.
+                        if (!running.value && startup.ready(active)) {
+                            markRunning(true)
+                            isConnecting.value = false
+                        }
+                        if (running.value && active > 0) {
+                            finishConnectionPipeline()
+                        } else if (!running.value && startup.timedOut(android.os.SystemClock.elapsedRealtime())) {
+                            failConnectionPipeline(transportPipelineStep())
+                            handleCriticalError("Не удалось запустить туннель за 25 с. Проверьте сеть и повторите подключение.")
+                            return@forEachLine
                         }
 
                         val speedStr = Regex("Скорость:\\s*([^|]+)").find(msg)
@@ -1146,8 +1142,13 @@ object TunnelManager {
                             ?.groupValues?.getOrNull(1)?.trim()
 
                         val isDirectVpn = currentParams?.isAmneziaWgDirect == true
-                        if (active <= 0 && !running.value) {
-                            val waitingText = if (isDirectVpn) "Рукопожатие с сервером…" else "Подключение к серверам…"
+                        if (!running.value) {
+                            val waitingText = when {
+                                isDirectVpn -> "Рукопожатие с сервером…"
+                                active > 0 -> "Запуск туннеля…"
+                                startup.requested -> "Ожидание настроек туннеля…"
+                                else -> "Подключение к серверам…"
+                            }
                             stats.value = waitingText
                             notificationStats.value = waitingText
                         } else {
@@ -1419,13 +1420,16 @@ object TunnelManager {
                             val rawCtx = lastContext?.get()
                             if (ip.isEmpty() || rawCtx == null) {
                                 failConnectionPipeline(ConnectionStep.RAW)
-                                updateLog("rawtun_conf_error", "[RAW] Некорректный конфиг от сервера или нет контекста", 99, true)
+                                handleCriticalError("Не удалось получить настройки Raw IP от сервера.")
                             } else {
-                                scope.launch(Dispatchers.Main) {
+                                launch(Dispatchers.Main) {
                                     try {
+                                        if (!current()) return@launch
                                         RawTunEngine.start(rawCtx, ip, dnsCsv, mtu, rawTunSockName)
+                                        if (!current()) return@launch
+                                        check(RawTunEngine.isReady()) { "Интерфейс VPN недоступен" }
+                                        startup.localReady(ConnectionStep.RAW)
                                         markConnectionPipelineCompleted(ConnectionStep.RAW)
-                                        finishConnectionPipeline()
                                         updateLog("rawtun_addr", "[RAW] TUN адрес: $ip (MTU $mtu)", 1, false)
                                         if (!running.value) {
                                             val waitHint = if (rawParams?.isAmneziaWgDirect == true) "Рукопожатие с сервером…" else "Ожидание ответа сервера…"
@@ -1436,6 +1440,7 @@ object TunnelManager {
                                             triggerAmneziaHandshakeProbe()
                                         }
                                     } catch (e: Exception) {
+                                        if (!current()) return@launch
                                         failConnectionPipeline(ConnectionStep.RAW)
                                         val msg = "Ошибка запуска VPN-интерфейса: ${e.readableMessage()}"
                                         updateLog("rawtun_start_error", msg, 99, true)
@@ -1463,8 +1468,8 @@ object TunnelManager {
                         // финальный шаг для Raw — дальше идёт RAW-конфиг (см. блок
                         // collectingRawConfig выше), поэтому здесь его не завершаем.
                         if (!isRaw) {
+                            startup.localReady(ConnectionStep.SOCKS)
                             markConnectionPipelineCompleted(ConnectionStep.SOCKS)
-                            finishConnectionPipeline()
                         }
                         stats.value = if (isRaw) {
                             "Ожидание данных..."
@@ -1486,25 +1491,32 @@ object TunnelManager {
                                 // Userspace WG + SOCKS поднимает Go; Android VPN не трогаем.
                                 updateLog("socks_wg_conf", "[SOCKS] Конфиг получен, ждём локальный прокси…", 1, false)
                             } else {
-                                scope.launch(Dispatchers.Main) {
+                                launch(Dispatchers.Main) {
                                     try {
+                                        if (!current()) return@launch
+                                        val helper = checkNotNull(wgHelper)
                                         val keepExisting = keepWireGuardOnNextConfig &&
                                             preservedWireGuardConfig == configStr &&
                                             wgHelper?.watchdogState() == WireGuardHelper.WatchdogState.UP
                                         keepWireGuardOnNextConfig = false
                                         preservedWireGuardConfig = null
                                         if (!keepExisting) {
-                                            wgHelper?.startTunnel(configStr)
+                                            helper.startTunnel(configStr)
                                         } else {
                                             updateLog("network_wg_kept", "[VPN] WireGuard-интерфейс сохранён при перезапуске транспорта", 1, false)
                                         }
+                                        if (!current()) return@launch
+                                        check(helper.watchdogState() == WireGuardHelper.WatchdogState.UP) {
+                                            "Интерфейс WireGuard недоступен"
+                                        }
+                                        startup.localReady(ConnectionStep.VPN)
                                         markConnectionPipelineCompleted(ConnectionStep.VPN)
-                                        finishConnectionPipeline()
                                     } catch (e: Exception) {
+                                        if (!current()) return@launch
                                         failConnectionPipeline(ConnectionStep.VPN)
                                         val msg = "Ошибка запуска VPN: ${e.readableMessage()}"
                                         updateLog("vpn_start_error", msg, 99, true)
-                                        lastFatalError.value = msg
+                                        handleCriticalError(msg)
                                     }
                                 }
                             }
@@ -1632,7 +1644,7 @@ object TunnelManager {
     private fun handleCriticalError(message: String) {
         lastFatalError.value = message
         updateLog("circuit_breaker", "[СТОП] $message", -1, true)
-        stop()
+        stop(force = true)
     }
 
     private fun handleHashError() {
@@ -1827,7 +1839,6 @@ object TunnelManager {
 
                 isReconnecting.value = true
                 transportRestartInProgress = true
-                preserveVpnDuringReconnect = preserveVpn
                 updateLog("reconnect", "🔄 Переподключение ($reason)...", 50, false)
                 try {
                     val previousWireGuardConfig = config.value?.trim()
@@ -1857,6 +1868,7 @@ object TunnelManager {
                     lastActiveAtMs = 0L
                     lastStatsReceivedAtMs = 0L
                     resetTransportTrafficHealth()
+                    isConnecting.value = true
                     markRunning(false)
                     config.value = null
                     start(context, params, isSwitching = true)
@@ -1873,7 +1885,6 @@ object TunnelManager {
                 } catch (e: Exception) {
                     handleSwitchingStartFailed(e.message ?: e::class.java.simpleName)
                 } finally {
-                    preserveVpnDuringReconnect = false
                     transportRestartInProgress = false
                     isReconnecting.value = false
                 }
@@ -1903,7 +1914,7 @@ object TunnelManager {
     private suspend fun awaitRawTunReady(timeoutMs: Long = 20_000L) {
         val deadline = System.currentTimeMillis() + timeoutMs
         while (System.currentTimeMillis() < deadline) {
-            if (RawTunEngine.running) return
+            if (RawTunEngine.isReady()) return
             val proc = process
             if (proc == null || !proc.isAlive) {
                 error("RAW: go_client завершился до подъёма TUN")
@@ -1917,8 +1928,8 @@ object TunnelManager {
         val deadline = System.currentTimeMillis() + timeoutMs
         while (System.currentTimeMillis() < deadline) {
             when (wgHelper?.watchdogState()) {
-                WireGuardHelper.WatchdogState.UP,
-                WireGuardHelper.WatchdogState.DISABLED_BY_EMPTY_WHITELIST -> return
+                WireGuardHelper.WatchdogState.UP -> return
+                WireGuardHelper.WatchdogState.DISABLED_BY_EMPTY_WHITELIST -> error("Выберите хотя бы одно приложение для VPN")
                 else -> Unit
             }
             val proc = process

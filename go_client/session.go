@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/tls"
+	"encoding/binary"
 	"fmt"
 	"log"
 	"math/rand"
@@ -136,39 +137,68 @@ func (n *NullLogger) Warnf(_ string, _ ...interface{})  {}
 func (n *NullLogger) Error(_ string)                    {}
 func (n *NullLogger) Errorf(_ string, _ ...interface{}) {}
 
-func RunSession(
-	ctx context.Context,
-	tp *TurnParams,
-	peer *net.UDPAddr,
-	d *Dispatcher,
-	localPort string,
-	getConfig bool,
-	configCh chan<- string,
-	sessionID int,
-	creds *Credentials,
-	deviceID, password string,
-	stats *Stats,
-	allocateGate <-chan time.Time,
-) (bool, error) {
-	return RunSessionWithAttempt(ctx, tp, peer, d, localPort, getConfig, configCh, sessionID, 0, creds, deviceID, password, stats, allocateGate)
+func makeKeepalive(deviceID string) []byte {
+	pkt := getPktBuf(keepaliveMinSize + rand.Intn(keepaliveMaxSize))
+	pkt[0] = keepaliveByte
+	clear(pkt[1:17])
+	copy(pkt[1:17], deviceID)
+	for i := 17; i < len(pkt); i++ {
+		pkt[i] = keepaliveByte
+	}
+	return pkt
 }
 
-func RunSessionWithAttempt(
+// AUTH is a one-way datagram. Wait for a pong or a real downlink packet
+// before letting the dispatcher send application traffic on this relay.
+func confirmRawRelay(conn net.Conn, deviceID string, downlink chan<- []byte) error {
+	if err := conn.SetReadDeadline(time.Now().Add(configReadTimeout)); err != nil {
+		return err
+	}
+	defer conn.SetReadDeadline(time.Time{})
+	ping := makeKeepalive(deviceID)
+	defer putPktBuf(ping)
+	if _, err := conn.Write(ping); err != nil {
+		return err
+	}
+	buf := getPktBuf(2000)
+	n, err := conn.Read(buf)
+	if err != nil {
+		putPktBuf(buf)
+		return err
+	}
+	if n == 1 && buf[0] == keepaliveByte {
+		putPktBuf(buf)
+		serverAnswersKeepalive.Store(true)
+		return nil
+	}
+	// A denial also starts with a 4 in the high nibble ('D' == 0x44).
+	headerLen := int(buf[0]&0xf) * 4
+	if n >= 20 && buf[0]>>4 == 4 && headerLen >= 20 && headerLen <= n && int(binary.BigEndian.Uint16(buf[2:4])) == n {
+		select {
+		case downlink <- buf[:n]:
+		default:
+			putPktBuf(buf)
+		}
+		return nil
+	}
+	putPktBuf(buf)
+	return fmt.Errorf("сервер не подтвердил поток Raw IP")
+}
+
+func runSession(
 	ctx context.Context,
 	tp *TurnParams,
 	peer *net.UDPAddr,
 	d *Dispatcher,
 	localPort string,
-	getConfig bool,
-	configCh chan<- string,
+	gate *configGate,
 	sessionID int,
 	attempt int,
 	creds *Credentials,
 	deviceID, password string,
 	stats *Stats,
 	allocateGate <-chan time.Time,
-) (bool, error) {
-	configDelivered := false
+) error {
 	var firstWrapUp uint32
 	var firstWrapDown uint32
 	var firstWireWrite uint32
@@ -176,7 +206,7 @@ func RunSessionWithAttempt(
 
 	target, err := selectTurnTarget(tp, creds.TurnURLs, sessionID+attempt)
 	if err != nil {
-		return false, err
+		return err
 	}
 	turnAddr := target.Addr
 
@@ -185,7 +215,7 @@ func RunSessionWithAttempt(
 		if ctx.Err() == nil {
 			turnHealth.markFailed(turnAddr, time.Now())
 		}
-		return false, err
+		return err
 	}
 	defer turnConnCloser.Close()
 
@@ -214,7 +244,7 @@ func RunSessionWithAttempt(
 		LoggerFactory:          &NullLoggerFactory{},
 	})
 	if err != nil {
-		return false, fmt.Errorf("TURN клиент: %w", err)
+		return fmt.Errorf("TURN клиент: %w", err)
 	}
 	defer tc.Close()
 
@@ -222,7 +252,7 @@ func RunSessionWithAttempt(
 		if ctx.Err() == nil {
 			turnHealth.markFailed(turnAddr, time.Now())
 		}
-		return false, fmt.Errorf("TURN Listen: %w", err)
+		return fmt.Errorf("TURN Listen: %w", err)
 	}
 
 	// Глобальный rate-limit на сам момент TURN Allocate (не только на старт
@@ -237,7 +267,7 @@ func RunSessionWithAttempt(
 		select {
 		case <-allocateGate:
 		case <-ctx.Done():
-			return false, ctx.Err()
+			return ctx.Err()
 		}
 	}
 
@@ -248,12 +278,12 @@ func RunSessionWithAttempt(
 		}
 		errStr := err.Error()
 		if strings.Contains(errStr, "Quota") || strings.Contains(errStr, "486") {
-			return false, fmt.Errorf("TURN квота: %w", err)
+			return fmt.Errorf("TURN квота: %w", err)
 		}
 		if ctx.Err() == nil {
 			turnHealth.markFailed(turnAddr, time.Now())
 		}
-		return false, fmt.Errorf("TURN Allocate: %w", err)
+		return fmt.Errorf("TURN Allocate: %w", err)
 	}
 	defer relay.Close()
 
@@ -291,11 +321,11 @@ func RunSessionWithAttempt(
 		// ─── Прямой режим: RTP-obfs AEAD прямо поверх TURN relay, без DTLS ───
 		obfsCfg, obfsErr := NewObfsConfig(tp.ObfsMode)
 		if obfsErr != nil {
-			return false, fmt.Errorf("RTP-obfs config: %w", obfsErr)
+			return fmt.Errorf("RTP-obfs config: %w", obfsErr)
 		}
 		obfsWriteState, obfsErr := NewObfsState()
 		if obfsErr != nil {
-			return false, fmt.Errorf("RTP-obfs state: %w", obfsErr)
+			return fmt.Errorf("RTP-obfs state: %w", obfsErr)
 		}
 		obfsWriteState.OfferExtension()
 		activeConn = &obfsDirectConn{
@@ -317,11 +347,11 @@ func RunSessionWithAttempt(
 		if useWrap {
 			dtlsObfsCfg, err = NewObfsConfig(tp.ObfsMode)
 			if err != nil {
-				return false, fmt.Errorf("RTP-obfs config: %w", err)
+				return fmt.Errorf("RTP-obfs config: %w", err)
 			}
 			obfsWriteState, err = NewObfsState()
 			if err != nil {
-				return false, fmt.Errorf("RTP-obfs state: %w", err)
+				return fmt.Errorf("RTP-obfs state: %w", err)
 			}
 			obfsWriteState.OfferExtension()
 		}
@@ -411,14 +441,14 @@ func RunSessionWithAttempt(
 		// DTLS с поддержкой Connection ID (без SNI)
 		cert, err := selfsign.GenerateSelfSigned()
 		if err != nil {
-			return false, fmt.Errorf("генерация сертификата: %w", err)
+			return fmt.Errorf("генерация сертификата: %w", err)
 		}
 
 		// Acquire handshake semaphore
 		select {
 		case handshakeSem <- struct{}{}:
 		case <-sessCtx.Done():
-			return false, sessCtx.Err()
+			return sessCtx.Err()
 		}
 
 		dtlsCfg := &dtls.Config{
@@ -435,7 +465,7 @@ func RunSessionWithAttempt(
 		dtlsConn, err := dtls.Client(pipeB, peer, dtlsCfg)
 		if err != nil {
 			<-handshakeSem
-			return false, fmt.Errorf("DTLS клиент: %w", err)
+			return fmt.Errorf("DTLS клиент: %w", err)
 		}
 
 		hctx, hcancel := context.WithTimeout(sessCtx, dtlsHandshakeTimeout)
@@ -452,66 +482,38 @@ func RunSessionWithAttempt(
 			if useWrap {
 				errStr := strings.ToLower(err.Error())
 				if strings.Contains(errStr, "deadline") || strings.Contains(errStr, "timeout") {
-					return false, fmt.Errorf("WRAP_AUTH_TIMEOUT: DTLS timeout, пароль/WRAP не подтверждён")
+					return fmt.Errorf("WRAP_AUTH_TIMEOUT: DTLS timeout, пароль/WRAP не подтверждён")
 				}
 			}
-			return false, fmt.Errorf("DTLS хендшейк: %w", err)
+			return fmt.Errorf("DTLS хендшейк: %w", err)
 		}
 		log.Printf("[ВОРКЕР #%d] [DTLS] Соединение с %s установлено", sessionID, peer)
 		activeConn = dtlsConn
 	}
 	defer activeConn.Close()
 
-	stats.ActiveConnections.Add(1)
-	defer stats.ActiveConnections.Add(-1)
-
-	// Запрос конфига
-	if getConfig && configCh != nil && tp.RawMode {
-		ip, dnsCSV, mtu, confErr := RequestRawConfig(activeConn, deviceID, password)
-		if confErr != nil {
-			errStr := confErr.Error()
-			if strings.Contains(errStr, "FATAL_AUTH") {
-				return false, confErr
+	configured, err := gate.authenticate(sessCtx, activeConn, tp.RawMode, localPort, deviceID, password)
+	if err != nil {
+		return err
+	}
+	if tp.RawMode {
+		// Send after the writer exits, before closing the relay. Otherwise old
+		// sessions can still receive downlink packets after a quick restart.
+		defer func() {
+			_ = activeConn.SetWriteDeadline(time.Now().Add(300 * time.Millisecond))
+			_, _ = activeConn.Write([]byte("DISCONNECT_RAW:" + deviceID))
+		}()
+		if !configured {
+			if err := confirmRawRelay(activeConn, deviceID, d.ReturnCh); err != nil {
+				if ctx.Err() == nil {
+					turnHealth.markFailed(turnAddr, time.Now())
+				}
+				return fmt.Errorf("проверка потока Raw IP: %w", err)
 			}
-			log.Printf("[ВОРКЕР #%d] Ошибка RAW-конфига: %v", sessionID, confErr)
-		} else if ip != "" {
-			conf := fmt.Sprintf("RAWCONF:%s|%s|%d", ip, dnsCSV, mtu)
-			select {
-			case configCh <- conf:
-				configDelivered = true
-				log.Printf("[ВОРКЕР #%d] RAW-конфиг получен, IP туннеля %s", sessionID, ip)
-			default:
-				configDelivered = true
-				log.Printf("[ВОРКЕР #%d] RAW-конфиг уже получен другим воркером", sessionID)
-			}
-		} else {
-			log.Printf("[ВОРКЕР #%d] Сервер пока не выдал IP туннеля, повторю позже", sessionID)
-		}
-	} else if getConfig && configCh != nil {
-		conf, confErr := RequestConfig(activeConn, localPort, deviceID, password)
-		if confErr != nil {
-			errStr := confErr.Error()
-			if strings.Contains(errStr, "FATAL_AUTH") {
-				return false, confErr
-			}
-			log.Printf("[ВОРКЕР #%d] Ошибка конфига: %v", sessionID, confErr)
-		} else if conf != "" {
-			select {
-			case configCh <- conf:
-				configDelivered = true
-				log.Printf("[ВОРКЕР #%d] Конфиг получен", sessionID)
-			default:
-				configDelivered = true
-				log.Printf("[ВОРКЕР #%d] Конфиг уже получен другим воркером", sessionID)
-			}
-		} else {
-			log.Printf("[ВОРКЕР #%d] Сервер пока не выдал WireGuard-конфиг, повторю позже", sessionID)
-		}
-	} else {
-		if authErr := SendAuth(activeConn, deviceID, password); authErr != nil {
-			log.Printf("[ВОРКЕР #%d] Ошибка авторизации: %v", sessionID, authErr)
 		}
 	}
+	stats.ActiveConnections.Add(1)
+	defer stats.ActiveConnections.Add(-1)
 
 	log.Printf("[ВОРКЕР #%d] [READY] Поток работает: TURN %s (relay %s) → сервер %s", sessionID, turnAddr, relay.LocalAddr(), peer)
 	turnHealth.markHealthy(turnAddr)
@@ -538,23 +540,6 @@ func RunSessionWithAttempt(
 	})
 	defer stopConn()
 
-	if tp.RawMode {
-		// Транспорт — UDP через TURN, у сервера нет способа узнать о разрыве
-		// соединения кроме таймаута (см. handleConnRaw). Явно сообщаем о
-		// намеренном отключении, чтобы сервер сразу освободил слот в
-		// rawRouter вместо того чтобы ждать простоя — иначе "мёртвые"
-		// соединения от прошлого сеанса засоряют round-robin в downlinkLoop
-		// при быстром переподключении того же устройства.
-		go func() {
-			select {
-			case <-ctx.Done():
-				_ = activeConn.SetWriteDeadline(time.Now().Add(500 * time.Millisecond))
-				_, _ = activeConn.Write([]byte("DISCONNECT_RAW:" + deviceID))
-			case <-sessCtx.Done():
-			}
-		}()
-	}
-
 	// Keepalive: prevents TURN allocation timeout and idle disconnect.
 	// Пакет не пишется напрямую в activeConn (это была бы вторая горутина,
 	// конкурирующая за conn с основным Writer'ом ниже) — кладётся в
@@ -566,8 +551,6 @@ func RunSessionWithAttempt(
 		t := time.NewTicker(livenessTick)
 		defer t.Stop()
 
-		didBytes := make([]byte, 16)
-		copy(didBytes, deviceID)
 		planner := newLivenessPlanner(liveness, time.Now())
 
 		for {
@@ -589,13 +572,7 @@ func RunSessionWithAttempt(
 				if !st.sendKeepalive {
 					continue
 				}
-				size := keepaliveMinSize + rand.Intn(keepaliveMaxSize)
-				pkt := getPktBuf(size)
-				pkt[0] = keepaliveByte
-				copy(pkt[1:17], didBytes)
-				for i := 17; i < size; i++ {
-					pkt[i] = keepaliveByte
-				}
+				pkt := makeKeepalive(deviceID)
 				select {
 				case slot.PrioCh <- pkt:
 				default:
@@ -735,10 +712,10 @@ func RunSessionWithAttempt(
 	log.Printf("[СЕССИЯ #%d] Завершена", sessionID)
 	select {
 	case sessionErr := <-sessionErrCh:
-		return configDelivered, sessionErr
+		return sessionErr
 	default:
 	}
-	return configDelivered, nil
+	return nil
 }
 
 func RunPing(

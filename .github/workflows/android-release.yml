@@ -149,13 +149,18 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -o pipefail
-          args=(--title "Moschata VPN ${GITHUB_REF_NAME}" --generate-notes)
+          args=(--title "Moschata VPN $GITHUB_REF_NAME")
+          notes="release-notes/$GITHUB_REF_NAME.md"
+          if [[ -s "$notes" ]]; then
+            args+=(--notes-file "$notes")
+          else
+            args+=(--generate-notes)
+          fi
           case "$GITHUB_REF_NAME" in
             *-alpha*|*-beta*|*-rc*) args+=(--prerelease) ;;
           esac
           if ! gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            gh release create "$GITHUB_REF_NAME" "${args[@]}" 2>&1 | tee publish_output.log || \
-              gh release create "$GITHUB_REF_NAME" --title "Moschata VPN ${GITHUB_REF_NAME}" --notes "Moschata VPN ${GITHUB_REF_NAME}" 2>&1 | tee -a publish_output.log
+            gh release create "$GITHUB_REF_NAME" "${args[@]}" --draft --verify-tag 2>&1 | tee publish_output.log
           fi
           for f in dist/*; do
             for attempt in 1 2 3; do
@@ -166,6 +171,9 @@ jobs:
               sleep 5
             done
           done
+          if [[ "$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft)" == true ]]; then
+            gh release edit "$GITHUB_REF_NAME" --draft=false
+          fi
 
       - name: Capture build log on failure
         if: failure()

@@ -31,6 +31,9 @@ object RawTunEngine {
     var running: Boolean = false
         private set
 
+    fun isReady(): Boolean =
+        running && RawTunVpnService.instance?.currentTunFd()?.fileDescriptor?.valid() == true
+
     private fun diag(message: String, isError: Boolean = false) {
         Log.i(TAG, message)
         runCatching { TunnelManager.addRawDiagLog(message, isError) }
