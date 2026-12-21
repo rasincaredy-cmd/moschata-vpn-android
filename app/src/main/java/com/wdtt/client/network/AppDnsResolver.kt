@@ -13,7 +13,7 @@ import java.net.URL
 import java.util.concurrent.TimeUnit
 import kotlin.random.Random
 
-/** Для исключений используем только выбранные в приложении серверы DNS. */
+/** Резолвер IPv4 для исключений сайта. Выбор DNS выполняет BypassRoutes. */
 object AppDnsResolver {
     private const val TAG = "AppDnsResolver"
     private const val DNS_PORT = 53

@@ -31,6 +31,13 @@ val russianServices = listOf(
     service("HeadHunter", "hh.ru", "ru.hh.android"),
 )
 
+private val presetDomains = russianServices.flatMap { it.sites }.toSet()
+
+// Public preset names can use Android's resolver on restricted networks.
+// Never forward custom names or override a private DNS selection this way.
+internal fun useSystemPresetDns(goDnsArg: String, host: String) =
+    goDnsArg == "yandex" && host in presetDomains
+
 data class DirectRules(
     val enabled: Boolean = true,
     val presets: Boolean = true,

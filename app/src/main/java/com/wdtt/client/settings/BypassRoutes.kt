@@ -297,7 +297,10 @@ object BypassRoutes {
         val cacheKey = "$goDnsArg|$host"
         val cached = resolveCache[cacheKey]
         if (cached != null && now - cached.first in 0 until RESOLVE_TTL_MS) return cached.second
-        val addresses = AppDnsResolver.lookupAForBypass(goDnsArg, host, 650)
+        val local = if (useSystemPresetDns(goDnsArg, host)) {
+            runCatching { AppDnsResolver.lookupAForBypass("operator", host) }.getOrDefault(emptySet())
+        } else emptySet()
+        val addresses = local.ifEmpty { AppDnsResolver.lookupAForBypass(goDnsArg, host, 650) }
         if (addresses.isNotEmpty() && !Thread.currentThread().isInterrupted) {
             resolveCache[cacheKey] = now to addresses
         }

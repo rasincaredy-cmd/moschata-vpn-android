@@ -67,6 +67,15 @@ class DirectRulesTest {
         assertTrue(result.allowedIps.split(", ").size <= 2000)
     }
 
+    @Test fun systemDnsOnlyForPublicPresetNamesWithDefaultDns() {
+        assertTrue(useSystemPresetDns("yandex", "gosuslugi.ru"))
+        assertFalse(useSystemPresetDns("yandex", "private.example.org"))
+        assertFalse(useSystemPresetDns("yandex", "other.gosuslugi.ru"))
+        for (dns in listOf("doh-yandex", "doh-google", "cloudflare", "custom:192.0.2.1", "doh:https://example.org")) {
+            assertFalse(useSystemPresetDns(dns, "vk.ru"))
+        }
+    }
+
     @Test fun noFalseCompletionOrPrivateDetailsFromLogs() {
         val initial = ConnectionStage.PREPARE
         assertEquals(initial, initial.after("30 seconds"))
