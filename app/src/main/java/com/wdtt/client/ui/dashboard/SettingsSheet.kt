@@ -151,7 +151,7 @@ fun SettingsSheet(
                             fontWeight = FontWeight.Bold
                         )
                         Text(
-                            text = "Исключить приложения (банки, Госуслуги), чтобы они работали напрямую без VPN.",
+                            text = "Выбрать сайты и приложения без VPN и изменить пресеты.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )

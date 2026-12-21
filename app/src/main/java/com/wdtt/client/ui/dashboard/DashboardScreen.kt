@@ -12,6 +12,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.outlined.CallSplit
+import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -116,7 +119,6 @@ fun DashboardScreen(
     var vkAuthBusy by remember { mutableStateOf(false) }
     var vkLoggedIn by remember { mutableStateOf(VkAuthWebViewManager.hasVkSessionCookie()) }
     var vkAccount by remember { mutableStateOf<VkAccount?>(null) }
-    val turnTransportDefault by settingsStore.turnTransport.collectAsStateWithLifecycle(initialValue = SettingsStore.TURN_TRANSPORT_UDP)
     var bypassSettingsExpanded by rememberSaveable { mutableStateOf(false) }
 
     LaunchedEffect(vkLoggedIn, vkTeamsCreds) {
@@ -136,13 +138,7 @@ fun DashboardScreen(
 
     val profiles by profilesStore.profiles.collectAsStateWithLifecycle(initialValue = emptyList())
     val subscriptions by profilesStore.subscriptions.collectAsStateWithLifecycle(initialValue = emptyList())
-    val developerModeEnabled by settingsStore.developerModeEnabled.collectAsStateWithLifecycle(initialValue = false)
     val bypassDisclaimerDismissed by settingsStore.bypassDisclaimerDismissed.collectAsStateWithLifecycle(initialValue = false)
-    val whitelistReport by WhiteListDetectorManager.report.collectAsStateWithLifecycle()
-    val whitelistChecking by WhiteListDetectorManager.isChecking.collectAsStateWithLifecycle()
-    val isFreeInternet = WhiteListDetectorManager.isFreeInternetDetected(whitelistReport)
-    val isBypassBlockedByFreeInternet = false
-
     val activeProfile = remember(profiles, currentProfileId) { profiles.find { it.id == currentProfileId } }
 
     val wgProfiles = remember(profiles) {
@@ -175,13 +171,6 @@ fun DashboardScreen(
     val isBypassMode = selectedMode == DashboardVpnMode.BYPASS
     val hasActiveServer = activeProfile != null || currentProfileName.isNotBlank() || currentPeer.isNotBlank()
 
-    val visualState = when {
-        tunnelConnecting || tunnelReconnecting -> ConnectionVisualState.CONNECTING
-        tunnelRunning && isBypassMode -> ConnectionVisualState.CONNECTED_BYPASS
-        tunnelRunning -> ConnectionVisualState.CONNECTED_WIREGUARD
-        else -> ConnectionVisualState.IDLE
-    }
-
     var showProfilesSheet by rememberSaveable { mutableStateOf(false) }
     var showSettingsSheet by rememberSaveable { mutableStateOf(false) }
     var showWhiteListDetails by rememberSaveable { mutableStateOf(false) }
@@ -200,30 +189,31 @@ fun DashboardScreen(
     }
 
     // Таймер сессии
-    var sessionSeconds by remember { mutableLongStateOf(0L) }
     LaunchedEffect(tunnelRunning, tunnelConnecting) {
         if (!tunnelRunning && !tunnelConnecting) {
             WhiteListDetectorManager.runCheckIfUnchecked(context)
         }
     }
-    LaunchedEffect(tunnelRunning) {
-        if (tunnelRunning) {
-            val start = System.currentTimeMillis()
-            while (tunnelRunning) {
-                sessionSeconds = (System.currentTimeMillis() - start) / 1000L
-                delay(1000)
-            }
-        } else {
-            sessionSeconds = 0L
+    val started by TunnelManager.attemptSince.collectAsStateWithLifecycle()
+    val connected by TunnelManager.connectedSinceMs.collectAsStateWithLifecycle()
+    val stage by TunnelManager.stage.collectAsStateWithLifecycle()
+    val proxy by TunnelManager.socksOnly.collectAsStateWithLifecycle()
+    val rules by settingsStore.directRules.collectAsStateWithLifecycle(initialValue = null)
+    val applied by AppliedRules.current.collectAsStateWithLifecycle()
+    val busy = tunnelConnecting || tunnelReconnecting
+    val online = tunnelRunning && !busy
+    val welcome = !hasActiveServer && profiles.isEmpty() && !online && !busy
+    val error = lastFatalError?.takeUnless { online || busy || dismissedError || welcome }
+    var formattedDuration by remember { mutableStateOf("00:00") }
+    LaunchedEffect(busy, started, online, connected) {
+        while (busy || online) {
+            val age = if (busy) android.os.SystemClock.elapsedRealtime() - started
+                else System.currentTimeMillis() - connected
+            val sec = (age / 1000).coerceAtLeast(0)
+            formattedDuration = if (sec >= 3600) "%d:%02d:%02d".format(sec/3600, sec/60%60, sec%60)
+                else "%02d:%02d".format(sec/60, sec%60)
+            delay(1000)
         }
-    }
-
-    val formattedDuration = remember(sessionSeconds) {
-        val hours = sessionSeconds / 3600
-        val mins = (sessionSeconds % 3600) / 60
-        val secs = sessionSeconds % 60
-        if (hours > 0) String.format("%02d:%02d:%02d", hours, mins, secs)
-        else String.format("%02d:%02d", mins, secs)
     }
 
     val hashCount = remember(currentHashes) {
@@ -233,16 +223,29 @@ fun DashboardScreen(
 
     fun applyModeSwitch(targetMode: DashboardVpnMode, alsoStart: Boolean = false) {
         val candidates = if (targetMode == DashboardVpnMode.REGULAR) wgProfiles else bypassProfiles
-        val chosen = candidates.firstOrNull() ?: return
+        val chosen = candidates.firstOrNull()
+        if (chosen == null) {
+            if (targetMode == selectedMode && hasActiveServer && alsoStart) onToggleConnection()
+            else showProfilesSheet = true
+            return
+        }
         val wasRunning = tunnelRunning || tunnelConnecting
         scope.launch {
             if (wasRunning) {
                 TunnelControl.stop(context.applicationContext)
-                delay(450)
+                val stopped = kotlinx.coroutines.withTimeoutOrNull(4_000L) {
+                    while (TunnelManager.running.value || TunnelManager.isConnecting.value) delay(50)
+                    true
+                }
+                if (stopped != true) {
+                    Toast.makeText(context, "VPN ещё отключается. Повторите выбор режима.", Toast.LENGTH_SHORT).show()
+                    return@launch
+                }
             }
-            profilesStore.applyProfile(context, chosen.id)
-            if (wasRunning || alsoStart) {
-                TunnelControl.startFromSavedSettings(context.applicationContext)
+            TunnelManager.lastFatalError.value = null
+            if (selectedMode != targetMode || activeProfile == null) profilesStore.applyProfile(context, chosen.id)
+            if ((wasRunning || alsoStart) && !TunnelManager.running.value && !TunnelManager.isConnecting.value) {
+                onToggleConnection()
                 if (wasRunning) {
                     Toast.makeText(
                         context,
@@ -285,12 +288,17 @@ fun DashboardScreen(
 
     if (currentOverlayScreen == "exceptions") {
         Scaffold(
+            bottomBar = {
+                HomeNavigation(1, { currentOverlayScreen = null }, {},
+                    { currentOverlayScreen = null; showProfilesSheet = true },
+                    { currentOverlayScreen = null; showSettingsSheet = true })
+            },
             topBar = {
                 TopAppBar(
-                    title = { Text("Исключения приложений") },
+                    title = { Text("Без VPN") },
                     navigationIcon = {
                         IconButton(onClick = { currentOverlayScreen = null }) {
-                            Icon(Icons.Filled.ArrowBack, contentDescription = "Назад")
+                            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Назад")
                         }
                     }
                 )
@@ -310,7 +318,7 @@ fun DashboardScreen(
                     title = { Text("Журнал работы") },
                     navigationIcon = {
                         IconButton(onClick = { currentOverlayScreen = null }) {
-                            Icon(Icons.Filled.ArrowBack, contentDescription = "Назад")
+                            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Назад")
                         }
                     }
                 )
@@ -337,7 +345,7 @@ fun DashboardScreen(
                             BypassAutoTuner.stop()
                             currentOverlayScreen = null
                         }) {
-                            Icon(Icons.Filled.ArrowBack, contentDescription = "Назад")
+                            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Назад")
                         }
                     }
                 )
@@ -364,234 +372,87 @@ fun DashboardScreen(
         return
     }
 
-    Scaffold(
-        topBar = {
-            TopAppBar(
-                title = {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Text("🦫", fontSize = 24.sp)
-                        Text(
-                            text = "Moschata VPN",
-                            style = MaterialTheme.typography.titleLarge,
-                            fontWeight = FontWeight.Bold
-                        )
-                    }
-                },
-                actions = {
-                    IconButton(onClick = { showProfilesSheet = true }) {
-                        Icon(
-                            Icons.Filled.Dns,
-                            contentDescription = "Серверы и подписки",
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                    IconButton(onClick = { showSettingsSheet = true }) {
-                        Icon(
-                            Icons.Filled.Settings,
-                            contentDescription = "Настройки",
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                },
-                colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = Color.Transparent
-                )
-            )
+
+    fun toggle() {
+        if (!online && !busy && !hasActiveServer) {
+            showProfilesSheet = true
+        } else if (!online && !busy && isBypassMode && !bypassDisclaimerDismissed && !bypassDisclaimerSeenThisSession) {
+            pendingBypassConnect = true
+            showBypassDisclaimerDialog = true
+        } else {
+            onToggleConnection()
         }
-    ) { paddingValues ->
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(paddingValues)
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 18.dp, vertical = 6.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(14.dp)
-        ) {
-            // ═══ 1. Статус и Hero-кнопка (фиксированная высота зоны статуса — интерфейс не прыгает!) ═══
-            Column(
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                // Верхний блок статуса в пустом месте НАД кнопкой (фиксированная высота 62.dp)
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(62.dp)
-                ) {
-                    Text(
-                        text = when (visualState) {
-                            ConnectionVisualState.IDLE -> "Готов к подключению"
-                            ConnectionVisualState.CONNECTING -> "Установка соединения…"
-                            ConnectionVisualState.CONNECTED_WIREGUARD -> "Защищено • Обычный VPN"
-                            ConnectionVisualState.CONNECTED_BYPASS -> "Защищено • Обход БС"
-                            ConnectionVisualState.DISCONNECTING -> "Отключение…"
-                        },
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold,
-                        color = when (visualState) {
-                            ConnectionVisualState.CONNECTED_WIREGUARD -> Color(0xFF00E676)
-                            ConnectionVisualState.CONNECTED_BYPASS -> Color(0xFF9D4EDD)
-                            ConnectionVisualState.CONNECTING -> Color(0xFFFFA726)
-                            else -> MaterialTheme.colorScheme.onSurface
-                        }
-                    )
+    }
 
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.height(28.dp)
-                    ) {
-                        when {
-                            tunnelRunning -> {
-                                Surface(
-                                    shape = CircleShape,
-                                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
-                                ) {
-                                    Text(
-                                        text = "Сессия: $formattedDuration",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
-                                    )
-                                }
-                                val speedBadge = remember(tunnelStats) {
-                                    tunnelStats.split("|")
-                                        .map { it.trim() }
-                                        .firstOrNull { it.startsWith("↓") || it.startsWith("Трафик:") }
-                                        .orEmpty()
-                                }
-                                if (speedBadge.isNotBlank()) {
-                                    Surface(
-                                        shape = CircleShape,
-                                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
-                                    ) {
-                                        Text(
-                                            text = speedBadge,
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.primary,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
-                                        )
-                                    }
-                                }
-                            }
-                            tunnelConnecting -> {
-                                Surface(
-                                    shape = CircleShape,
-                                    color = Color(0xFFFFA726).copy(alpha = 0.16f)
-                                ) {
-                                    Text(
-                                        text = tunnelStats.takeIf {
-                                            it.isNotBlank() && !it.startsWith("RAW", ignoreCase = true)
-                                        } ?: "Ожидание ответа сервера…",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = Color(0xFFFFB74D),
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)
-                                    )
-                                }
-                            }
-                            else -> {
-                                Surface(
-                                    shape = CircleShape,
-                                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f)
-                                ) {
-                                    val modeHint = when {
-                                        !hasActiveServer -> "Подписка не подключена"
-                                        selectedMode == DashboardVpnMode.BYPASS -> "Обход БС • VK TURN"
-                                        else -> "Обычный VPN • AmneziaWG"
-                                    }
-                                    Text(
-                                        text = modeHint,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-
-                HeroConnectButton(
-                    visualState = visualState,
-                    onClick = {
-                        if (!hasActiveServer && !tunnelRunning && !tunnelConnecting) {
-                            Toast.makeText(context, "Сначала добавьте подписку", Toast.LENGTH_SHORT).show()
-                            showProfilesSheet = true
-                        } else if (
-                            !tunnelRunning &&
-                            !tunnelConnecting &&
-                            selectedMode == DashboardVpnMode.BYPASS &&
-                            !bypassDisclaimerDismissed &&
-                            !bypassDisclaimerSeenThisSession
-                        ) {
-                            pendingBypassConnect = true
-                            showBypassDisclaimerDialog = true
-                        } else {
-                            onToggleConnection()
-                        }
+    val tryBypass = error != null && isRegularMode && bypassProfiles.isNotEmpty() &&
+        error.contains("AmneziaWG", true)
+    val mode = when {
+        isRegularMode -> "Обычный VPN · AmneziaWG"
+        isYandexMode -> "Яндекс.Документы"
+        vkTeamsCreds -> "Обход через VK Teams"
+        else -> "Обход через аккаунт VK"
+    }
+    Scaffold(bottomBar = {
+        HomeNavigation(when {
+            showSettingsSheet -> 3
+            showProfilesSheet -> 2
+            else -> 0
+        }, {}, { currentOverlayScreen = "exceptions" }, { showProfilesSheet = true }, { showSettingsSheet = true })
+    }) { padding ->
+        Column(Modifier.padding(padding).fillMaxSize().imePadding().verticalScroll(rememberScrollState()),
+            horizontalAlignment = Alignment.CenterHorizontally) {
+            Column(Modifier.widthIn(max = 580.dp).fillMaxWidth()) {
+                Brand()
+                ConnectionHeader(
+                    online = online && !proxy,
+                    title = when {
+                        welcome -> "Добро пожаловать"
+                        busy -> if (tunnelReconnecting) "Восстанавливаем связь" else "Подключение"
+                        online && proxy -> "Прокси включён"
+                        online -> "VPN включён"
+                        error != null -> connectionFailure(error, isRegularMode, stage)
+                        else -> "VPN выключен"
+                    },
+                    detail = when {
+                        welcome -> "Добавьте подписку для этого устройства"
+                        busy -> stage.description
+                        online && proxy -> "Только SOCKS5, без VPN"
+                        online -> mode
+                        error != null -> "Соединение без VPN"
+                        isBypassMode && connectionMode == SettingsStore.CONNECTION_MODE_SOCKS -> "Режим SOCKS5 без VPN"
+                        else -> "Соединение без VPN"
+                    },
+                    duration = formattedDuration.takeIf { busy },
+                    action = when {
+                        welcome -> null
+                        busy -> "Отменить"
+                        online -> "Отключить"
+                        tryBypass -> "Попробовать обход"
+                        error != null -> "Повторить"
+                        !hasActiveServer -> "Выбрать профиль"
+                        else -> "Подключить"
+                    },
+                    onAction = {
+                        if (tryBypass) {
+                            if (!bypassDisclaimerDismissed && !bypassDisclaimerSeenThisSession) {
+                                pendingBypassConnect = true
+                                showBypassDisclaimerDialog = true
+                            } else applyModeSwitch(DashboardVpnMode.BYPASS, alsoStart = true)
+                        } else toggle()
                     }
                 )
-            }
-
-            // ═══ 1b. Встроенный баннер ошибки подключения ═══
-            AnimatedVisibility(visible = lastFatalError != null && !dismissedError) {
-                val errText = lastFatalError.orEmpty()
-                Surface(
-                    shape = RoundedCornerShape(16.dp),
-                    color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.85f),
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.4f)),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Column(
-                        modifier = Modifier.padding(14.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.Top,
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Row(
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                modifier = Modifier.weight(1f)
-                            ) {
-                                Icon(
-                                    Icons.Filled.ErrorOutline,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.onErrorContainer,
-                                    modifier = Modifier.size(20.dp)
-                                )
-                                Text(
-                                    text = errText,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onErrorContainer,
-                                    fontWeight = FontWeight.Medium
-                                )
+                Column(Modifier.padding(horizontal = 20.dp)) {
+                    if (welcome) {
+                        Welcome(profilesStore, onScanQr)
+                    } else {
+                        if (online) SessionStats(tunnelStats, formattedDuration)
+                        if (error != null) {
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+                                if (tryBypass) TextButton(onClick = ::toggle) { Text("Повторить") }
+                                TextButton(onClick = { currentOverlayScreen = "logs" }) { Text("Журнал") }
+                                TextButton(onClick = { dismissedError = true }) { Text("Скрыть") }
                             }
-                            IconButton(
-                                onClick = { dismissedError = true },
-                                modifier = Modifier.size(24.dp)
-                            ) {
-                                Icon(
-                                    Icons.Filled.Close,
-                                    contentDescription = "Скрыть",
-                                    tint = MaterialTheme.colorScheme.onErrorContainer,
-                                    modifier = Modifier.size(16.dp)
-                                )
-                            }
-                        }
-
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            val errText = error
                             if (errText.contains("анонимный", true) || errText.contains("аккаунт VK", true)) {
                                 Button(
                                     onClick = {
@@ -621,720 +482,399 @@ fun DashboardScreen(
                                     Text(if (vkAuthBusy) "Ожидание…" else "Войти в VK", fontSize = 12.sp)
                                 }
                             }
-                            if (errText.contains("пароль", true) || errText.contains("mismatch", true)) {
-                                OutlinedButton(
-                                    onClick = {
-                                        val target = activeProfile ?: return@OutlinedButton
-                                        if (unbindBusy) return@OutlinedButton
-                                        scope.launch {
-                                            unbindBusy = true
-                                            val subUrl = subscriptions.find { it.groupId == target.groupId }?.url
-                                            val res = ProfileUnbindHelper.unbindProfile(context, target, subscriptionUrl = subUrl)
-                                            unbindBusy = false
-                                            if (res.isSuccess) {
-                                                dismissedError = true
-                                                Toast.makeText(context, "Устройство отвязано! Нажмите Подключить.", Toast.LENGTH_SHORT).show()
-                                            } else {
-                                                Toast.makeText(context, "Ошибка отвязки: ${res.exceptionOrNull()?.message}", Toast.LENGTH_LONG).show()
-                                            }
-                                        }
-                                    },
-                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                                    modifier = Modifier.height(34.dp)
-                                ) {
-                                    Text(if (unbindBusy) "Сброс..." else "Отвязать устройство", fontSize = 12.sp)
+                        }
+                        Spacer(Modifier.height(20.dp))
+                        Text("Режим подключения", fontWeight = FontWeight.Medium, fontSize = 16.sp)
+                        Spacer(Modifier.height(10.dp))
+                        Surface(shape = RoundedCornerShape(18.dp), color = MaterialTheme.colorScheme.surface) {
+                            Column {
+                                ModeRow("Обычный VPN", "Напрямую через AmneziaWG", Icons.Outlined.Language, isRegularMode) {
+                                    switchMode(DashboardVpnMode.REGULAR)
+                                }
+                                HorizontalDivider(Modifier.padding(start = 52.dp), color = MaterialTheme.colorScheme.outlineVariant)
+                                ModeRow("Обход", if (vkTeamsCreds) "Через VK Teams при ограничениях" else "Через аккаунт VK",
+                                    Icons.AutoMirrored.Outlined.CallSplit, isBypassMode) { switchMode(DashboardVpnMode.BYPASS) }
+                                if (isYandexMode || yandexProfiles.isNotEmpty() || yandexDocsEnabled) {
+                                    Text("Яндекс.Документы в разработке", Modifier.padding(16.dp),
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant)
                                 }
                             }
-                            if (errText.contains("AmneziaWG", true) && bypassProfiles.isNotEmpty() && !isBypassBlockedByFreeInternet) {
-                                Button(
-                                    onClick = {
-                                        dismissedError = true
-                                        switchMode(DashboardVpnMode.BYPASS)
-                                    },
-                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                                    modifier = Modifier.height(34.dp)
-                                ) {
-                                    Text("Переключить на Обход БС", fontSize = 12.sp)
-                                }
+                        }
+                    }
+                    Spacer(Modifier.height(12.dp))
+                    val direct = rules
+                    if (direct != null) {
+                        val active = if (online) applied else null
+                        val summary = when {
+                            online && proxy -> "В режиме SOCKS5 правила VPN не действуют"
+                            active != null && active.rules != direct -> "Переподключитесь для применения изменений"
+                            !direct.hasExceptions -> "Исключения выключены"
+                            direct.whitelist -> "Через VPN идут только выбранные приложения. Остальные видят IP провайдера"
+                            active != null && (active.routes.truncated || active.routes.unresolved.isNotEmpty()) ->
+                                "Часть правил не применена. При прямом доступе виден IP провайдера"
+                            direct.usePresets && direct.groups.isNotEmpty() ->
+                                "Российские сервисы из списка увидят IP провайдера"
+                            else -> "Выбранные сервисы увидят IP провайдера"
+                        }
+                        SummaryRow("Сайты и приложения без VPN", summary, Icons.Outlined.Widgets) {
+                            currentOverlayScreen = "exceptions"
+                        }
+                    }
+                    if (!welcome && isBypassMode) {
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                        Column(Modifier.padding(vertical = 10.dp)) {
+                            val protoSummary = if (connectionMode == SettingsStore.CONNECTION_MODE_RAWTUN) "Raw IP" else "WG"
+                            val transportSummary = if (turnTransport == SettingsStore.TURN_TRANSPORT_TCP) "TCP 443" else "UDP"
+                            val vkAccountMode = !vkTeamsCreds
+                            val obfsShort = when (obfsMode) {
+                                "video" -> "Видео"
+                                "unified" -> "Микс"
+                                else -> "Аудио"
                             }
-                            if ((errText.contains("Обход БС", true) || errText.contains("свободен", true)) && wgProfiles.isNotEmpty()) {
-                                Button(
-                                    onClick = {
-                                        dismissedError = true
-                                        switchMode(DashboardVpnMode.REGULAR)
-                                    },
-                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                                    modifier = Modifier.height(34.dp)
-                                ) {
-                                    Text("Обычный VPN", fontSize = 12.sp)
-                                }
+                            val totalAccountWorkers = SettingsStore.accountWorkers(hashCount, accountPerHash)
+                            val teamsWorkersCount = SettingsStore.teamsWorkers(workersPerHash)
+                            val bypassSummary = if (vkTeamsCreds) {
+                                "VK Teams · $teamsWorkersCount потоков · $obfsShort · $protoSummary ($transportSummary)"
+                            } else {
+                                "Аккаунт VK · ${accountPerHash}×$hashCount ($totalAccountWorkers потоков) · $obfsShort · $protoSummary ($transportSummary)"
                             }
-                            if (errText.contains("Белый Список", true) || errText.contains("свободен", true)) {
-                                OutlinedButton(
-                                    onClick = { WhiteListDetectorManager.runCheck(viaVpn = false) },
-                                    enabled = !whitelistChecking,
-                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                                    modifier = Modifier.height(34.dp)
-                                ) {
-                                    Text("Тест БС", fontSize = 12.sp)
-                                }
-                            }
-                            if (isBypassMode && bypassProfiles.isNotEmpty()) {
-                                OutlinedButton(
-                                    onClick = { currentOverlayScreen = "autotune" },
-                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                                    modifier = Modifier.height(34.dp)
-                                ) {
-                                    Text("Автоподбор", fontSize = 12.sp)
-                                }
-                            }
-                            TextButton(
-                                onClick = { currentOverlayScreen = "logs" },
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                                modifier = Modifier.height(34.dp)
+
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable { bypassSettingsExpanded = !bypassSettingsExpanded }
+                                    .heightIn(min = 48.dp)
+                                    .padding(vertical = 4.dp, horizontal = 4.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Text("Открыть логи", fontSize = 12.sp, color = MaterialTheme.colorScheme.onErrorContainer)
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "Настройки обхода",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                    Text(
+                                        text = bypassSummary,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                Icon(
+                                    imageVector = if (bypassSettingsExpanded) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
+                                    contentDescription = if (bypassSettingsExpanded) "Свернуть настройки" else "Развернуть настройки",
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
                             }
-                        }
-                    }
-                }
-            }
 
-            if (profiles.isEmpty()) {
-                // Приветственная карточка для нового пользователя без подписки
-                Surface(
-                    shape = RoundedCornerShape(22.dp),
-                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f),
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.3f)),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Column(
-                        modifier = Modifier.padding(18.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        Text(
-                            text = "Подключите подписку из бота",
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.Bold
-                        )
-                        Text(
-                            text = "Добавьте ссылку подписки из @MoschataVPN_bot, чтобы появились Обычный VPN (AmneziaWG) и Обход Белых Списков.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            textAlign = androidx.compose.ui.text.style.TextAlign.Center
-                        )
-                        Button(
-                            onClick = { showProfilesSheet = true },
-                            modifier = Modifier.fillMaxWidth(),
-                            shape = RoundedCornerShape(14.dp)
-                        ) {
-                            Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(8.dp))
-                            Text("Добавить подписку")
-                        }
-                    }
-                }
-            } else {
-                // ═══ 2. Выбор режима подключения прямо под кнопкой ═══
-                Column(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Text(
-                        text = "Режим работы",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(horizontal = 4.dp)
-                    )
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        ModeSelectorTile(
-                            modifier = Modifier.weight(1f),
-                            emoji = "🛡️",
-                            title = "Обычный VPN",
-                            subtitle = if (wgProfiles.isNotEmpty()) "AmneziaWG" else "Недоступен",
-                            selected = selectedMode == DashboardVpnMode.REGULAR,
-                            available = wgProfiles.isNotEmpty(),
-                            accentColor = Color(0xFF00E676),
-                            onClick = { switchMode(DashboardVpnMode.REGULAR) }
-                        )
-
-                        ModeSelectorTile(
-                            modifier = Modifier.weight(1f),
-                            emoji = "⚡",
-                            title = "Обход БС",
-                            subtitle = when {
-                                bypassProfiles.isEmpty() -> "Недоступен"
-                                else -> "VK TURN"
-                            },
-                            selected = selectedMode == DashboardVpnMode.BYPASS,
-                            available = bypassProfiles.isNotEmpty(),
-                            accentColor = Color(0xFF9D4EDD),
-                            onClick = { switchMode(DashboardVpnMode.BYPASS) }
-                        )
-
-                        if (yandexProfiles.isNotEmpty() || yandexDocsEnabled) {
-                            ModeSelectorTile(
-                                modifier = Modifier.weight(1f),
-                                emoji = "📄",
-                                title = "Яндекс БС",
-                                subtitle = "Скоро",
-                                selected = selectedMode == DashboardVpnMode.YANDEX,
-                                available = false,
-                                accentColor = Color(0xFFFFB74D),
-                                onClick = { switchMode(DashboardVpnMode.YANDEX) }
-                            )
-                        }
-                    }
-                }
-
-                // ═══ 3. Контекстные настройки выбранного режима ═══
-                AnimatedContent(
-                    targetState = selectedMode,
-                    label = "ModeSettingsTransition"
-                ) { mode ->
-                    when (mode) {
-                        DashboardVpnMode.REGULAR -> {
-                            Surface(
-                                shape = RoundedCornerShape(20.dp),
-                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f),
-                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.25f)),
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Column(
-                                    modifier = Modifier.padding(14.dp),
-                                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                                ) {
-                                    Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .clip(RoundedCornerShape(12.dp))
-                                            .clickable { showProfilesSheet = true }
-                                            .padding(4.dp),
-                                        horizontalArrangement = Arrangement.SpaceBetween,
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        Row(
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                            modifier = Modifier.weight(1f)
+                            AnimatedVisibility(visible = bypassSettingsExpanded) {
+                                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                                    // Способ получения TURN-кредов: VK Teams (без входа) или Аккаунт VK
+                                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        Text(
+                                            text = "Способ подключения",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                        FlowRow(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                            verticalArrangement = Arrangement.spacedBy(6.dp)
                                         ) {
-                                            Text("🇳🇱", fontSize = 22.sp)
-                                            Column {
-                                                Text(
-                                                    text = cleanProfileDisplayName(
-                                                        activeProfile?.name ?: currentProfileName,
-                                                        "Сервер AmneziaWG"
-                                                    ),
-                                                    style = MaterialTheme.typography.bodyMedium,
-                                                    fontWeight = FontWeight.Bold,
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis
-                                                )
-                                                Text(
-                                                    text = "Быстрый прямой туннель с обфускацией",
-                                                    style = MaterialTheme.typography.labelSmall,
-                                                    color = Color(0xFF00E676)
-                                                )
-                                            }
+                                            FilterChip(
+                                                selected = vkTeamsCreds,
+                                                enabled = !tunnelRunning && !vkAuthBusy,
+                                                onClick = { scope.launch { settingsStore.saveVkTeamsCreds(true) } },
+                                                label = { Text("VK Teams (без входа)") }
+                                            )
+                                            FilterChip(
+                                                selected = !vkTeamsCreds,
+                                                enabled = !tunnelRunning && !vkAuthBusy,
+                                                onClick = {
+                                                    scope.launch {
+                                                        settingsStore.saveVkTeamsCreds(false)
+                                                        settingsStore.saveVkAuthMode("account")
+                                                    }
+                                                },
+                                                label = { Text("Аккаунт VK") }
+                                            )
                                         }
-                                        Icon(
-                                            Icons.Filled.KeyboardArrowRight,
-                                            contentDescription = "Выбрать сервер",
-                                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                        Text(
+                                            text = if (vkTeamsCreds) {
+                                                "Ничего настраивать не нужно: ни ссылок на звонки, ни входа в VK."
+                                            } else {
+                                                "Запасной способ через аккаунт VK (лучше использовать дополнительный аккаунт)."
+                                            },
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
                                         )
                                     }
 
-                                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.25f))
-
-                                    Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .clip(RoundedCornerShape(12.dp))
-                                            .clickable { currentOverlayScreen = "exceptions" }
-                                            .padding(horizontal = 4.dp, vertical = 4.dp),
-                                        horizontalArrangement = Arrangement.SpaceBetween,
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
+                                    // Вход в аккаунт VK (только если выбран запасной режим «Аккаунт VK»)
+                                    AnimatedVisibility(visible = !vkTeamsCreds) {
                                         Row(
-                                            verticalAlignment = Alignment.CenterVertically,
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            OutlinedButton(
+                                                onClick = {
+                                                    scope.launch {
+                                                        vkAuthBusy = true
+                                                        try {
+                                                            val result = VkAuthWebViewManager.loginOnly(context)
+                                                            result.onSuccess {
+                                                                vkLoggedIn = true
+                                                                vkAccount = VkAccountInfo.current(context)
+                                                                Toast.makeText(context, "Вход в VK выполнен", Toast.LENGTH_SHORT).show()
+                                                            }.onFailure {
+                                                                vkLoggedIn = VkAuthWebViewManager.hasVkSessionCookie()
+                                                                Toast.makeText(context, "VK: ${it.message ?: "ошибка входа"}", Toast.LENGTH_LONG).show()
+                                                            }
+                                                        } finally {
+                                                            vkAuthBusy = false
+                                                        }
+                                                    }
+                                                },
+                                                enabled = !tunnelRunning && !vkAuthBusy,
+                                                modifier = Modifier.weight(1f),
+                                                shape = RoundedCornerShape(10.dp)
+                                            ) {
+                                                Text(
+                                                    when {
+                                                        vkAuthBusy -> "Ожидание входа VK..."
+                                                        vkLoggedIn && vkAccount != null -> "${vkAccount!!.name} ✓ (сменить)"
+                                                        vkLoggedIn -> "Аккаунт VK ✓ (сменить)"
+                                                        else -> "Войти в VK"
+                                                    },
+                                                    fontSize = 12.sp,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
+                                            if (vkLoggedIn) {
+                                                TextButton(
+                                                    onClick = {
+                                                        VkAuthWebViewManager.clearVkAuthCookies()
+                                                        VkCallLiveness.resetToken()
+                                                        vkLoggedIn = false
+                                                        vkAccount = null
+                                                        Toast.makeText(context, "Сессия VK очищена", Toast.LENGTH_SHORT).show()
+                                                    },
+                                                    enabled = !tunnelRunning && !vkAuthBusy
+                                                ) {
+                                                    Text("Выйти", fontSize = 12.sp)
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    // Маскировка трафика (Аудио / Видео / Микс голос+видео)
+                                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        Text(
+                                            text = "Маскировка",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
                                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                                         ) {
-                                            Icon(
-                                                Icons.Filled.CallSplit,
-                                                contentDescription = null,
-                                                modifier = Modifier.size(18.dp),
-                                                tint = MaterialTheme.colorScheme.primary
-                                            )
-                                            Text(
-                                                text = "Раздельное туннелирование (Банки / РФ)",
-                                                style = MaterialTheme.typography.bodySmall,
-                                                fontWeight = FontWeight.Medium
-                                            )
-                                        }
-                                        Icon(
-                                            Icons.Filled.ChevronRight,
-                                            contentDescription = null,
-                                            modifier = Modifier.size(18.dp),
-                                            tint = MaterialTheme.colorScheme.onSurfaceVariant
-                                        )
-                                    }
-                                }
-                            }
-                        }
-
-                        DashboardVpnMode.BYPASS, DashboardVpnMode.YANDEX -> {
-                            Surface(
-                                shape = RoundedCornerShape(20.dp),
-                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f),
-                                border = BorderStroke(1.dp, Color(0xFF9D4EDD).copy(alpha = 0.28f)),
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Column(
-                                    modifier = Modifier.padding(14.dp),
-                                    verticalArrangement = Arrangement.spacedBy(12.dp)
-                                ) {
-                                    if (isFreeInternet && wgProfiles.isNotEmpty()) {
-                                        Surface(
-                                            shape = RoundedCornerShape(12.dp),
-                                            color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f),
-                                            modifier = Modifier.fillMaxWidth()
-                                        ) {
-                                            Row(
-                                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.SpaceBetween
-                                            ) {
-                                                Text(
-                                                    text = "💡 Сеть свободна — для скорости подойдёт Обычный VPN",
-                                                    style = MaterialTheme.typography.labelMedium,
-                                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                            listOf("audio" to "Аудио", "video" to "Видео", "unified" to "Микс").forEach { (mode, label) ->
+                                                FilterChip(
+                                                    selected = obfsMode == mode,
+                                                    enabled = !tunnelRunning,
+                                                    onClick = { scope.launch { settingsStore.saveObfsMode(mode) } },
+                                                    label = { Text(label, maxLines = 1) },
                                                     modifier = Modifier.weight(1f)
                                                 )
-                                                TextButton(
-                                                    onClick = { switchMode(DashboardVpnMode.REGULAR) },
-                                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                                                    modifier = Modifier.height(28.dp)
-                                                ) {
-                                                    Text("Обычный", fontSize = 11.sp)
-                                                }
                                             }
                                         }
-                                    }
-
-                                    // Сервер и кнопка отвязки
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.SpaceBetween,
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        Row(
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                            modifier = Modifier
-                                                .weight(1f)
-                                                .clip(RoundedCornerShape(10.dp))
-                                                .clickable { showProfilesSheet = true }
-                                                .padding(vertical = 2.dp)
-                                        ) {
-                                            Text(if (activeProfile?.isPcDevice == true) "💻" else "⚡", fontSize = 20.sp)
-                                            Column {
-                                                Text(
-                                                    text = cleanProfileDisplayName(
-                                                        activeProfile?.name ?: currentProfileName,
-                                                        "Профиль Обхода БС"
-                                                    ),
-                                                    style = MaterialTheme.typography.bodyMedium,
-                                                    fontWeight = FontWeight.Bold,
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis
-                                                )
-                                                Text(
-                                                    text = "Нажмите для смены профиля/устройства",
-                                                    style = MaterialTheme.typography.labelSmall,
-                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                                )
-                                            }
-                                        }
-
-                                        if (activeProfile != null && activeProfile.password.isNotBlank()) {
-                                            IconButton(
-                                                onClick = {
-                                                    if (!unbindBusy) unbindTargetProfile = activeProfile
-                                                },
-                                                modifier = Modifier.size(34.dp)
-                                            ) {
-                                                if (unbindBusy) {
-                                                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-                                                } else {
-                                                    Icon(
-                                                        Icons.Filled.LinkOff,
-                                                        contentDescription = "Отвязать устройство",
-                                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                        modifier = Modifier.size(18.dp)
-                                                    )
-                                                }
-                                            }
-                                        }
-                                    }
-
-                                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.25f))
-
-                                    // Компактный аккордеон тонких настроек обхода БС
-                                    val protoSummary = if (connectionMode == SettingsStore.CONNECTION_MODE_RAWTUN) "Raw IP" else "WG"
-                                    val transportSummary = if (turnTransportDefault == SettingsStore.TURN_TRANSPORT_TCP) "TCP 443" else "UDP"
-                                    val vkAccountMode = !vkTeamsCreds
-                                    val obfsShort = when (obfsMode) {
-                                        "video" -> "Видео"
-                                        "unified" -> "Микс"
-                                        else -> "Аудио"
-                                    }
-                                    val totalAccountWorkers = SettingsStore.accountWorkers(hashCount, accountPerHash)
-                                    val teamsWorkersCount = SettingsStore.teamsWorkers(workersPerHash)
-                                    val bypassSummary = if (vkTeamsCreds) {
-                                        "VK Teams · $teamsWorkersCount потоков · $obfsShort · $protoSummary ($transportSummary)"
-                                    } else {
-                                        "Аккаунт VK · ${accountPerHash}×$hashCount ($totalAccountWorkers потоков) · $obfsShort · $protoSummary ($transportSummary)"
-                                    }
-
-                                    Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .clip(RoundedCornerShape(10.dp))
-                                            .clickable { bypassSettingsExpanded = !bypassSettingsExpanded }
-                                            .padding(vertical = 4.dp, horizontal = 2.dp),
-                                        horizontalArrangement = Arrangement.SpaceBetween,
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        Column(modifier = Modifier.weight(1f)) {
-                                            Text(
-                                                text = "Настройки обхода",
-                                                style = MaterialTheme.typography.labelMedium,
-                                                fontWeight = FontWeight.SemiBold,
-                                                color = MaterialTheme.colorScheme.onSurface
-                                            )
-                                            Text(
-                                                text = bypassSummary,
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = Color(0xFFCE93D8)
-                                            )
-                                        }
-                                        Icon(
-                                            imageVector = if (bypassSettingsExpanded) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
-                                            contentDescription = if (bypassSettingsExpanded) "Свернуть настройки" else "Развернуть настройки",
-                                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                        Text(
+                                            text = when (obfsMode) {
+                                                "video" -> "Трафик выглядит как видеозвонок VK (H.264)."
+                                                "unified" -> "Как настоящий звонок: мелкие пакеты идут голосом, крупные — видео."
+                                                else -> "Трафик выглядит как голосовой звонок VK (OPUS)."
+                                            } + if (tunnelRunning) " Сменить можно после отключения." else "",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
                                         )
                                     }
 
-                                    AnimatedVisibility(visible = bypassSettingsExpanded) {
-                                        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                                            // Способ получения TURN-кредов: VK Teams (без входа) или Аккаунт VK
-                                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    // Мощность потоков — ползунком как в оригинале
+                                    if (vkAccountMode) {
+                                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
                                                 Text(
-                                                    text = "Способ подключения",
+                                                    text = "Потоков на ссылку",
                                                     style = MaterialTheme.typography.labelMedium,
                                                     fontWeight = FontWeight.SemiBold,
                                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                                 )
-                                                FlowRow(
-                                                    modifier = Modifier.fillMaxWidth(),
-                                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                                                ) {
-                                                    FilterChip(
-                                                        selected = vkTeamsCreds,
-                                                        enabled = !tunnelRunning && !vkAuthBusy,
-                                                        onClick = { scope.launch { settingsStore.saveVkTeamsCreds(true) } },
-                                                        label = { Text("VK Teams (без входа)") }
-                                                    )
-                                                    FilterChip(
-                                                        selected = !vkTeamsCreds,
-                                                        enabled = !tunnelRunning && !vkAuthBusy,
-                                                        onClick = {
-                                                            scope.launch {
-                                                                settingsStore.saveVkTeamsCreds(false)
-                                                                settingsStore.saveVkAuthMode("account")
-                                                            }
-                                                        },
-                                                        label = { Text("Аккаунт VK") }
-                                                    )
-                                                }
                                                 Text(
-                                                    text = if (vkTeamsCreds) {
-                                                        "Ничего настраивать не нужно: ни ссылок на звонки, ни входа в VK."
+                                                    text = "$accountPerHash · всего $totalAccountWorkers",
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = MaterialTheme.colorScheme.primary,
+                                                    modifier = Modifier.clearAndSetSemantics { }
+                                                )
+                                            }
+                                            CompactSteppedSlider(
+                                                value = accountPerHash.toFloat(),
+                                                onValueChange = { raw ->
+                                                    val value = raw.roundToInt()
+                                                        .coerceIn(1, SettingsStore.VK_ACCOUNT_MAX_WORKERS_PER_HASH)
+                                                    if (value != accountPerHash) {
+                                                        scope.launch { settingsStore.saveVkAccountWorkersPerHash(value) }
+                                                    }
+                                                },
+                                                valueRange = 1f..SettingsStore.VK_ACCOUNT_MAX_WORKERS_PER_HASH.toFloat(),
+                                                stepSize = 1f,
+                                                enabled = !tunnelRunning,
+                                                modifier = Modifier.fillMaxWidth()
+                                            )
+                                            val overDefault = accountPerHash > SettingsStore.VK_ACCOUNT_DEFAULT_WORKERS_PER_HASH
+                                            Text(
+                                                text = if (overDefault) {
+                                                    "Без запаса: лимит VK — 10 на ссылку, рекомендуем ${SettingsStore.VK_ACCOUNT_DEFAULT_WORKERS_PER_HASH}"
+                                                } else {
+                                                    "Квота VK — 10 на ссылку (рекомендуем ${SettingsStore.VK_ACCOUNT_DEFAULT_WORKERS_PER_HASH})"
+                                                },
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = if (overDefault) MaterialTheme.colorScheme.tertiary
+                                                else MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                    } else {
+                                        val maxWorkers = SettingsStore.maxWorkers(
+                                            accountMode = false,
+                                            hashCount = hashCount,
+                                            teams = vkTeamsCreds
+                                        ).toFloat()
+                                        val step = SettingsStore.WORKERS_PER_VK_GROUP.toFloat()
+                                        val clampedWorkers = (
+                                            ((workersPerHash.toFloat().coerceIn(step, maxWorkers) / step).roundToInt()) *
+                                                SettingsStore.WORKERS_PER_VK_GROUP
+                                            ).coerceIn(SettingsStore.WORKERS_PER_VK_GROUP, maxWorkers.toInt())
+
+                                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Text(
+                                                    text = "Мощность потоков",
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                )
+                                                Text(
+                                                    text = "$clampedWorkers потоков",
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = MaterialTheme.colorScheme.primary,
+                                                    modifier = Modifier.clearAndSetSemantics { }
+                                                )
+                                            }
+                                            CompactSteppedSlider(
+                                                value = clampedWorkers.toFloat(),
+                                                onValueChange = { raw ->
+                                                    val snapped = ((raw / step).roundToInt() * SettingsStore.WORKERS_PER_VK_GROUP)
+                                                        .coerceIn(SettingsStore.WORKERS_PER_VK_GROUP, maxWorkers.toInt())
+                                                    if (snapped != workersPerHash) {
+                                                        scope.launch { settingsStore.saveWorkersPerHash(snapped) }
+                                                    }
+                                                },
+                                                valueRange = step..maxWorkers,
+                                                stepSize = step,
+                                                enabled = !tunnelRunning,
+                                                modifier = Modifier.fillMaxWidth()
+                                            )
+                                            if (vkTeamsCreds) {
+                                                Text(
+                                                    text = "Звонков будет создано: ${clampedWorkers / SettingsStore.WORKERS_PER_VK_GROUP}. Рекомендуем 18–36 потоков.",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                )
+                                            }
+                                        }
+                                    }
+
+                                    // Протокол и транспорт обхода
+                                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        Text(
+                                            text = "Режим обхода и транспорт",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                        FlowRow(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            FilterChip(
+                                                selected = connectionMode == SettingsStore.CONNECTION_MODE_VPN,
+                                                onClick = { scope.launch { settingsStore.saveConnectionMode(SettingsStore.CONNECTION_MODE_VPN) } },
+                                                label = { Text("WireGuard (56000)") }
+                                            )
+                                            FilterChip(
+                                                selected = connectionMode == SettingsStore.CONNECTION_MODE_RAWTUN,
+                                                onClick = { scope.launch { settingsStore.saveConnectionMode(SettingsStore.CONNECTION_MODE_RAWTUN) } },
+                                                label = { Text("Raw IP (56003)") }
+                                            )
+                                            FilterChip(
+                                                selected = turnTransport == SettingsStore.TURN_TRANSPORT_TCP,
+                                                onClick = {
+                                                    val next = if (turnTransport == SettingsStore.TURN_TRANSPORT_TCP) {
+                                                        SettingsStore.TURN_TRANSPORT_UDP
                                                     } else {
-                                                        "Запасной способ через аккаунт VK (лучше использовать дополнительный аккаунт)."
-                                                    },
-                                                    style = MaterialTheme.typography.labelSmall,
-                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                                )
-                                            }
-
-                                            // Вход в аккаунт VK (только если выбран запасной режим «Аккаунт VK»)
-                                            AnimatedVisibility(visible = !vkTeamsCreds) {
-                                                Row(
-                                                    modifier = Modifier.fillMaxWidth(),
-                                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                                    verticalAlignment = Alignment.CenterVertically
-                                                ) {
-                                                    OutlinedButton(
-                                                        onClick = {
-                                                            scope.launch {
-                                                                vkAuthBusy = true
-                                                                try {
-                                                                    val result = VkAuthWebViewManager.loginOnly(context)
-                                                                    result.onSuccess {
-                                                                        vkLoggedIn = true
-                                                                        vkAccount = VkAccountInfo.current(context)
-                                                                        Toast.makeText(context, "Вход в VK выполнен", Toast.LENGTH_SHORT).show()
-                                                                    }.onFailure {
-                                                                        vkLoggedIn = VkAuthWebViewManager.hasVkSessionCookie()
-                                                                        Toast.makeText(context, "VK: ${it.message ?: "ошибка входа"}", Toast.LENGTH_LONG).show()
-                                                                    }
-                                                                } finally {
-                                                                    vkAuthBusy = false
-                                                                }
-                                                            }
-                                                        },
-                                                        enabled = !tunnelRunning && !vkAuthBusy,
-                                                        modifier = Modifier.weight(1f),
-                                                        shape = RoundedCornerShape(10.dp)
-                                                    ) {
-                                                        Text(
-                                                            when {
-                                                                vkAuthBusy -> "Ожидание входа VK..."
-                                                                vkLoggedIn && vkAccount != null -> "${vkAccount!!.name} ✓ (сменить)"
-                                                                vkLoggedIn -> "Аккаунт VK ✓ (сменить)"
-                                                                else -> "Войти в VK"
-                                                            },
-                                                            fontSize = 12.sp,
-                                                            maxLines = 1,
-                                                            overflow = TextOverflow.Ellipsis
-                                                        )
+                                                        SettingsStore.TURN_TRANSPORT_TCP
                                                     }
-                                                    if (vkLoggedIn) {
-                                                        TextButton(
-                                                            onClick = {
-                                                                VkAuthWebViewManager.clearVkAuthCookies()
-                                                                VkCallLiveness.resetToken()
-                                                                vkLoggedIn = false
-                                                                vkAccount = null
-                                                                Toast.makeText(context, "Сессия VK очищена", Toast.LENGTH_SHORT).show()
-                                                            },
-                                                            enabled = !tunnelRunning && !vkAuthBusy
-                                                        ) {
-                                                            Text("Выйти", fontSize = 12.sp)
-                                                        }
-                                                    }
+                                                    scope.launch { settingsStore.saveTurnTransport(next) }
+                                                },
+                                                label = {
+                                                    Text(if (turnTransport == SettingsStore.TURN_TRANSPORT_TCP) "TURN: TCP 443" else "TURN: UDP")
                                                 }
-                                            }
+                                            )
+                                        }
 
-                                            // Маскировка трафика (Аудио / Видео / Микс голос+видео)
-                                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                                Text(
-                                                    text = "Маскировка",
-                                                    style = MaterialTheme.typography.labelMedium,
-                                                    fontWeight = FontWeight.SemiBold,
-                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                                )
-                                                Row(
-                                                    modifier = Modifier.fillMaxWidth(),
-                                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                                ) {
-                                                    listOf("audio" to "Аудио", "video" to "Видео", "unified" to "Микс").forEach { (mode, label) ->
-                                                        FilterChip(
-                                                            selected = obfsMode == mode,
-                                                            enabled = !tunnelRunning,
-                                                            onClick = { scope.launch { settingsStore.saveObfsMode(mode) } },
-                                                            label = { Text(label, maxLines = 1) },
-                                                            modifier = Modifier.weight(1f)
-                                                        )
-                                                    }
-                                                }
-                                                Text(
-                                                    text = when (obfsMode) {
-                                                        "video" -> "Трафик выглядит как видеозвонок VK (H.264)."
-                                                        "unified" -> "Как настоящий звонок: мелкие пакеты идут голосом, крупные — видео."
-                                                        else -> "Трафик выглядит как голосовой звонок VK (OPUS)."
-                                                    } + if (tunnelRunning) " Сменить можно после отключения." else "",
-                                                    style = MaterialTheme.typography.labelSmall,
-                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                                )
-                                            }
-
-                                            // Мощность потоков — ползунком как в оригинале
-                                            if (vkAccountMode) {
-                                                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                                    Row(
-                                                        modifier = Modifier.fillMaxWidth(),
-                                                        horizontalArrangement = Arrangement.SpaceBetween,
-                                                        verticalAlignment = Alignment.CenterVertically
-                                                    ) {
-                                                        Text(
-                                                            text = "Потоков на ссылку",
-                                                            style = MaterialTheme.typography.labelMedium,
-                                                            fontWeight = FontWeight.SemiBold,
-                                                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                                                        )
-                                                        Text(
-                                                            text = "$accountPerHash · всего $totalAccountWorkers",
-                                                            style = MaterialTheme.typography.labelMedium,
-                                                            fontWeight = FontWeight.Bold,
-                                                            color = Color(0xFF9D4EDD),
-                                                            modifier = Modifier.clearAndSetSemantics { }
-                                                        )
-                                                    }
-                                                    CompactSteppedSlider(
-                                                        value = accountPerHash.toFloat(),
-                                                        onValueChange = { raw ->
-                                                            val value = raw.roundToInt()
-                                                                .coerceIn(1, SettingsStore.VK_ACCOUNT_MAX_WORKERS_PER_HASH)
-                                                            if (value != accountPerHash) {
-                                                                scope.launch { settingsStore.saveVkAccountWorkersPerHash(value) }
-                                                            }
-                                                        },
-                                                        valueRange = 1f..SettingsStore.VK_ACCOUNT_MAX_WORKERS_PER_HASH.toFloat(),
-                                                        stepSize = 1f,
-                                                        enabled = !tunnelRunning,
-                                                        modifier = Modifier.fillMaxWidth()
-                                                    )
-                                                    val overDefault = accountPerHash > SettingsStore.VK_ACCOUNT_DEFAULT_WORKERS_PER_HASH
-                                                    Text(
-                                                        text = if (overDefault) {
-                                                            "Без запаса: лимит VK — 10 на ссылку, рекомендуем ${SettingsStore.VK_ACCOUNT_DEFAULT_WORKERS_PER_HASH}"
-                                                        } else {
-                                                            "Квота VK — 10 на ссылку (рекомендуем ${SettingsStore.VK_ACCOUNT_DEFAULT_WORKERS_PER_HASH})"
-                                                        },
-                                                        style = MaterialTheme.typography.labelSmall,
-                                                        color = if (overDefault) MaterialTheme.colorScheme.tertiary
-                                                        else MaterialTheme.colorScheme.onSurfaceVariant
-                                                    )
-                                                }
-                                            } else {
-                                                val maxWorkers = SettingsStore.maxWorkers(
-                                                    accountMode = false,
-                                                    hashCount = hashCount,
-                                                    teams = vkTeamsCreds
-                                                ).toFloat()
-                                                val step = SettingsStore.WORKERS_PER_VK_GROUP.toFloat()
-                                                val clampedWorkers = (
-                                                    ((workersPerHash.toFloat().coerceIn(step, maxWorkers) / step).roundToInt()) *
-                                                        SettingsStore.WORKERS_PER_VK_GROUP
-                                                    ).coerceIn(SettingsStore.WORKERS_PER_VK_GROUP, maxWorkers.toInt())
-
-                                                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                                    Row(
-                                                        modifier = Modifier.fillMaxWidth(),
-                                                        horizontalArrangement = Arrangement.SpaceBetween,
-                                                        verticalAlignment = Alignment.CenterVertically
-                                                    ) {
-                                                        Text(
-                                                            text = "Мощность потоков",
-                                                            style = MaterialTheme.typography.labelMedium,
-                                                            fontWeight = FontWeight.SemiBold,
-                                                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                                                        )
-                                                        Text(
-                                                            text = "$clampedWorkers потоков",
-                                                            style = MaterialTheme.typography.labelMedium,
-                                                            fontWeight = FontWeight.Bold,
-                                                            color = Color(0xFF9D4EDD),
-                                                            modifier = Modifier.clearAndSetSemantics { }
-                                                        )
-                                                    }
-                                                    CompactSteppedSlider(
-                                                        value = clampedWorkers.toFloat(),
-                                                        onValueChange = { raw ->
-                                                            val snapped = ((raw / step).roundToInt() * SettingsStore.WORKERS_PER_VK_GROUP)
-                                                                .coerceIn(SettingsStore.WORKERS_PER_VK_GROUP, maxWorkers.toInt())
-                                                            if (snapped != workersPerHash) {
-                                                                scope.launch { settingsStore.saveWorkersPerHash(snapped) }
-                                                            }
-                                                        },
-                                                        valueRange = step..maxWorkers,
-                                                        stepSize = step,
-                                                        enabled = !tunnelRunning,
-                                                        modifier = Modifier.fillMaxWidth()
-                                                    )
-                                                    if (vkTeamsCreds) {
-                                                        Text(
-                                                            text = "Звонков будет создано: ${clampedWorkers / SettingsStore.WORKERS_PER_VK_GROUP}. Рекомендуем 18–36 потоков.",
-                                                            style = MaterialTheme.typography.labelSmall,
-                                                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                                                        )
-                                                    }
-                                                }
-                                            }
-
-                                            // Протокол и транспорт обхода
-                                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                                Text(
-                                                    text = "Режим обхода и транспорт",
-                                                    style = MaterialTheme.typography.labelMedium,
-                                                    fontWeight = FontWeight.SemiBold,
-                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                                )
-                                                FlowRow(
-                                                    modifier = Modifier.fillMaxWidth(),
-                                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                                                ) {
-                                                    FilterChip(
-                                                        selected = connectionMode == SettingsStore.CONNECTION_MODE_VPN,
-                                                        onClick = { scope.launch { settingsStore.saveConnectionMode(SettingsStore.CONNECTION_MODE_VPN) } },
-                                                        label = { Text("WireGuard (56000)") }
-                                                    )
-                                                    FilterChip(
-                                                        selected = connectionMode == SettingsStore.CONNECTION_MODE_RAWTUN,
-                                                        onClick = { scope.launch { settingsStore.saveConnectionMode(SettingsStore.CONNECTION_MODE_RAWTUN) } },
-                                                        label = { Text("Raw IP (56003)") }
-                                                    )
-                                                    FilterChip(
-                                                        selected = turnTransport == SettingsStore.TURN_TRANSPORT_TCP,
-                                                        onClick = {
-                                                            val next = if (turnTransport == SettingsStore.TURN_TRANSPORT_TCP) {
-                                                                SettingsStore.TURN_TRANSPORT_UDP
-                                                            } else {
-                                                                SettingsStore.TURN_TRANSPORT_TCP
-                                                            }
-                                                            scope.launch { settingsStore.saveTurnTransport(next) }
-                                                        },
-                                                        label = {
-                                                            Text(if (turnTransport == SettingsStore.TURN_TRANSPORT_TCP) "TURN: TCP 443" else "TURN: UDP")
-                                                        }
-                                                    )
-                                                }
-
-                                                OutlinedButton(
-                                                    onClick = { currentOverlayScreen = "autotune" },
-                                                    modifier = Modifier.fillMaxWidth(),
-                                                    shape = RoundedCornerShape(12.dp)
-                                                ) {
-                                                    Icon(Icons.Filled.Tune, null, modifier = Modifier.size(16.dp))
-                                                    Spacer(Modifier.width(8.dp))
-                                                    Text("Автоподбор настроек под оператора", fontSize = 13.sp)
-                                                }
-                                            }
+                                        OutlinedButton(
+                                            onClick = { currentOverlayScreen = "autotune" },
+                                            modifier = Modifier.fillMaxWidth(),
+                                            shape = RoundedCornerShape(12.dp)
+                                        ) {
+                                            Icon(Icons.Filled.Tune, null, modifier = Modifier.size(16.dp))
+                                            Spacer(Modifier.width(8.dp))
+                                            Text("Автоподбор настроек под оператора", fontSize = 13.sp)
                                         }
                                     }
                                 }
                             }
                         }
                     }
+                    if (error != null && activeProfile != null && activeProfile.password.isNotBlank()) {
+                        TextButton(onClick = { unbindTargetProfile = activeProfile }, enabled = !unbindBusy) {
+                            Text("Отвязать устройство")
+                        }
+                    }
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    WhiteListTestCard(
+                        onOpenDetails = { showWhiteListDetails = true },
+                        onSwitchToBypassMode = { switchMode(DashboardVpnMode.BYPASS) }
+                    )
+                    Spacer(Modifier.height(20.dp))
                 }
             }
-
-            // ═══ 4. Виджет Детектора Белого Списка ═══
-            WhiteListTestCard(
-                onOpenDetails = { showWhiteListDetails = true },
-                onSwitchToBypassMode = { switchMode(DashboardVpnMode.BYPASS) }
-            )
-
-            Spacer(modifier = Modifier.height(12.dp))
         }
     }
 
@@ -1376,10 +916,10 @@ fun DashboardScreen(
     if (showBypassDisclaimerDialog) {
         AlertDialog(
             onDismissRequest = { showBypassDisclaimerDialog = false },
-            title = { Text("⚡ Что такое Обход БС", fontWeight = FontWeight.Bold) },
+            title = { Text("Как работает обход", fontWeight = FontWeight.Bold) },
             text = {
                 Text(
-                    "Этот режим работает через звонки VK и спасает в ситуациях, когда мобильный оператор включает жёсткие ограничения (белые списки) или обычный VPN не подключается.\n\n" +
+                    "Обход подключается через VK. Попробуйте его, если оператор ограничивает доступ к сайтам или обычный VPN не отвечает.\n\n" +
                     "В обычной сети рекомендуем «Обычный VPN» — он быстрее и экономичнее для батареи."
                 )
             },
@@ -1469,59 +1009,6 @@ fun DashboardScreen(
     }
 }
 
-@Composable
-private fun ModeSelectorTile(
-    modifier: Modifier = Modifier,
-    emoji: String,
-    title: String,
-    subtitle: String,
-    selected: Boolean,
-    available: Boolean,
-    accentColor: Color,
-    onClick: () -> Unit
-) {
-    Surface(
-        shape = RoundedCornerShape(18.dp),
-        color = when {
-            selected -> accentColor.copy(alpha = 0.18f)
-            else -> MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f)
-        },
-        border = BorderStroke(
-            width = if (selected) 1.5.dp else 1.dp,
-            color = when {
-                selected -> accentColor
-                else -> MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.25f)
-            }
-        ),
-        modifier = modifier
-            .alpha(if (available) 1f else 0.52f)
-            .clip(RoundedCornerShape(18.dp))
-            .clickable(onClick = onClick)
-    ) {
-        Column(
-            modifier = Modifier.padding(horizontal = 6.dp, vertical = 10.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(4.dp)
-        ) {
-            Text(emoji, fontSize = 20.sp)
-            Text(
-                text = title,
-                fontSize = 12.5.sp,
-                letterSpacing = (-0.2).sp,
-                fontWeight = if (selected) FontWeight.Bold else FontWeight.SemiBold,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-            Text(
-                text = subtitle,
-                fontSize = 11.sp,
-                color = if (selected) accentColor else MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-        }
-    }
-}
 
 @Composable
 private fun CompactSteppedSlider(

@@ -19,8 +19,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.outlined.FileDownload
-import androidx.compose.material.icons.outlined.FileUpload
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -43,12 +42,12 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.graphics.drawable.toBitmap
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.wdtt.client.AppliedRules
 import com.wdtt.client.BypassRoutes
 import com.wdtt.client.BypassShare
 import com.wdtt.client.SettingsStore
 import com.wdtt.client.TunnelManager
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -70,7 +69,7 @@ object AppCache {
     val iconCache: MutableMap<String, ImageBitmap?> = HashMap()
 }
 
-private enum class ExceptionsPane { Routes, Apps }
+private enum class ExceptionsPane { Presets, Routes, Apps }
 
 private val BypassCardShape = RoundedCornerShape(24.dp)
 private val BypassControlShape = RoundedCornerShape(14.dp)
@@ -83,7 +82,7 @@ fun ExceptionsTab() {
     val settingsStore = remember { SettingsStore(context) }
     val colors = MaterialTheme.colorScheme
 
-    var pane by rememberSaveable { mutableStateOf(ExceptionsPane.Routes) }
+    var pane by rememberSaveable { mutableStateOf(ExceptionsPane.Presets) }
 
     val savedExcluded by settingsStore.excludedApps.collectAsStateWithLifecycle(initialValue = "")
     val selectedPackages = remember(savedExcluded) {
@@ -98,11 +97,8 @@ fun ExceptionsTab() {
 
     val isWhitelist by settingsStore.isWhitelist.collectAsStateWithLifecycle(initialValue = false)
     val savedBypass by settingsStore.bypassRoutes.collectAsStateWithLifecycle(initialValue = "")
-    val connectionMode by settingsStore.connectionMode.collectAsStateWithLifecycle(
-        initialValue = SettingsStore.CONNECTION_MODE_VPN
-    )
-    val isRawTunMode = SettingsStore.normalizeConnectionMode(connectionMode) ==
-        SettingsStore.CONNECTION_MODE_RAWTUN
+    val settings by settingsStore.directRules.collectAsStateWithLifecycle(initialValue = null)
+    val applied by AppliedRules.current.collectAsStateWithLifecycle()
     val tunnelRunning by TunnelManager.running.collectAsStateWithLifecycle(initialValue = false)
     val bypassRules = remember(savedBypass) {
         BypassRoutes.limitRules(BypassRoutes.parseRules(savedBypass))
@@ -131,23 +127,8 @@ fun ExceptionsTab() {
                 val raw = capped.joinToString("\n")
                 settingsStore.saveBypassRoutes(raw)
                 BypassRoutes.clearResolveCache()
-                val result = withContext(Dispatchers.IO) {
-                    BypassRoutes.buildAllowedIps(raw, context)
-                }
-                bypassHint = when {
-                    result.unresolved.isNotEmpty() ->
-                        "Не резолвится: ${result.unresolved.take(2).joinToString()}"
-                    result.truncated ->
-                        "Список урезан — слишком много адресов"
-                    isRawTunMode && tunnelRunning ->
-                        "В режиме Raw список применится при следующем подключении"
-                    capped.isEmpty() -> null
-                    limitNote != null -> limitNote
-                    else -> null
-                }
-                if (!isRawTunMode) {
-                    TunnelManager.reloadWireGuard()
-                }
+                bypassHint = limitNote
+                TunnelManager.reloadWireGuard()
             } catch (e: Exception) {
                 bypassHint = "Ошибка: ${e.message}"
             } finally {
@@ -157,8 +138,12 @@ fun ExceptionsTab() {
     }
 
     fun addBypassRule() {
-        val rule = newRule.trim()
+        val rule = BypassRoutes.normalizeRuleInput(newRule)
         if (rule.isEmpty() || bypassBusy) return
+        if (!BypassRoutes.validRule(rule)) {
+            bypassHint = "Введите домен, IPv4 или подсеть"
+            return
+        }
         if (bypassRules.any { it.equals(rule, ignoreCase = true) }) {
             bypassHint = "Уже в списке"
             newRule = ""
@@ -247,7 +232,7 @@ fun ExceptionsTab() {
     }
 
     LaunchedEffect(pane) {
-        if (pane != ExceptionsPane.Apps && AppCache.cachedList != null) return@LaunchedEffect
+        if (pane == ExceptionsPane.Routes) return@LaunchedEffect
         if (AppCache.cachedList == null) {
             isLoading = true
         }
@@ -258,10 +243,7 @@ fun ExceptionsTab() {
             val seenPackages = HashSet<String>(installed.size)
             installed.forEach { app ->
                 val pkg = app.packageName
-                if (pkg != context.packageName &&
-                    !pkg.contains("vkontakte") &&
-                    !pkg.contains("vk.calls")
-                ) {
+                if (pkg != context.packageName) {
                     seenPackages.add(pkg)
                     val isSystem = (app.flags and android.content.pm.ApplicationInfo.FLAG_SYSTEM) != 0
                     val iconBitmap = if (AppCache.iconCache.containsKey(pkg)) {
@@ -294,7 +276,10 @@ fun ExceptionsTab() {
         isLoading = false
     }
 
-    val filteredApps = remember(appsList, showSystemApps, searchQuery, selectedPackages) {
+    val rules = settings ?: return
+    val current = if (tunnelRunning) applied else null
+    val checked = selectedPackages + rules.presetApps
+    val filteredApps = remember(appsList, showSystemApps, searchQuery, checked) {
         val baseList = if (showSystemApps) appsList else appsList.filter { !it.isSystem }
         val matchingApps = if (searchQuery.isBlank()) {
             baseList
@@ -305,7 +290,7 @@ fun ExceptionsTab() {
             }
         }
         matchingApps.sortedWith(
-            compareByDescending<AppItem> { it.packageName in selectedPackages }
+            compareByDescending<AppItem> { it.packageName in checked }
                 .thenBy { it.name.lowercase(Locale.getDefault()) }
                 .thenBy { it.packageName }
         )
@@ -327,76 +312,52 @@ fun ExceptionsTab() {
             )
         }
 
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(top = 4.dp, bottom = 12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            SingleChoiceSegmentedButtonRow(
-                modifier = Modifier.weight(1f)
-            ) {
-                SegmentedButton(
-                    selected = pane == ExceptionsPane.Routes,
-                    onClick = { pane = ExceptionsPane.Routes },
-                    shape = SegmentedButtonDefaults.itemShape(0, 2),
-                    colors = SegmentedButtonDefaults.colors(
-                        activeContainerColor = colors.secondaryContainer,
-                        activeContentColor = colors.onSecondaryContainer,
-                        inactiveContainerColor = Color.Transparent,
-                        inactiveContentColor = colors.onSurfaceVariant
-                    ),
-                    border = SegmentedButtonDefaults.borderStroke(colors.outlineVariant.copy(alpha = 0.7f))
-                ) {
-                    Text(
-                        "Сайты  ${bypassRules.size}",
-                        style = MaterialTheme.typography.labelLarge,
-                        fontWeight = FontWeight.Medium,
-                        maxLines = 1
-                    )
-                }
-                SegmentedButton(
-                    selected = pane == ExceptionsPane.Apps,
-                    onClick = { pane = ExceptionsPane.Apps },
-                    shape = SegmentedButtonDefaults.itemShape(1, 2),
-                    colors = SegmentedButtonDefaults.colors(
-                        activeContainerColor = colors.secondaryContainer,
-                        activeContentColor = colors.onSecondaryContainer,
-                        inactiveContainerColor = Color.Transparent,
-                        inactiveContentColor = colors.onSurfaceVariant
-                    ),
-                    border = SegmentedButtonDefaults.borderStroke(colors.outlineVariant.copy(alpha = 0.7f))
-                ) {
-                    Text(
-                        "Приложения  ${selectedPackages.size}",
-                        style = MaterialTheme.typography.labelLarge,
-                        fontWeight = FontWeight.Medium,
-                        maxLines = 1
-                    )
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text("Раздельное туннелирование", fontWeight = FontWeight.Medium)
+                Text(if (rules.enabled) "При прямом подключении получатель видит IP провайдера"
+                    else "Исключения отключены. Списки сохранены",
+                    style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+            }
+            Switch(rules.enabled, onCheckedChange = { value ->
+                scope.launch { settingsStore.enableSplit(value); TunnelManager.reloadWireGuard() }
+            })
+        }
+        if (current != null && current.rules != rules) {
+            Text("Пока действуют прежние правила. Отключите VPN и подключитесь снова.",
+                color = colors.primary, style = MaterialTheme.typography.bodySmall)
+        }
+        Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+            ExceptionsPane.entries.forEach { item ->
+                val selected = pane == item
+                val width = if (item == ExceptionsPane.Apps) 1.4f else 1f
+                Surface(Modifier.weight(width).clip(BypassControlShape)
+                    .selectable(selected, role = Role.Tab) { pane = item },
+                    color = if (selected) colors.secondaryContainer else Color.Transparent) {
+                    Box(Modifier.heightIn(min = 48.dp), contentAlignment = Alignment.Center) {
+                        Text(when (item) {
+                            ExceptionsPane.Presets -> "Пресеты"
+                            ExceptionsPane.Routes -> "Сайты"
+                            ExceptionsPane.Apps -> "Приложения"
+                        }, fontSize = 12.sp, lineHeight = 16.sp, textAlign = TextAlign.Center)
+                    }
                 }
             }
-            IconButton(
-                onClick = { showExportDialog = true },
-                enabled = !shareBusy && !bypassBusy,
-                modifier = Modifier.size(38.dp)
-            ) {
-                Icon(
-                    Icons.Outlined.FileUpload,
-                    contentDescription = "Экспорт",
-                    tint = colors.onSurfaceVariant
-                )
-            }
-            IconButton(
-                onClick = { importLauncher.launch("*/*") },
-                enabled = !shareBusy && !bypassBusy,
-                modifier = Modifier.size(38.dp)
-            ) {
-                Icon(
-                    Icons.Outlined.FileDownload,
-                    contentDescription = "Импорт",
-                    tint = colors.onSurfaceVariant
-                )
+            var menuOpen by remember { mutableStateOf(false) }
+            Box {
+                IconButton(onClick = { menuOpen = true }, enabled = !shareBusy && !bypassBusy) {
+                    Icon(Icons.Filled.MoreVert, "Импорт и экспорт своих правил")
+                }
+                DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                    DropdownMenuItem(text = { Text("Экспорт своих правил") }, onClick = {
+                        menuOpen = false
+                        showExportDialog = true
+                    })
+                    DropdownMenuItem(text = { Text("Импорт правил") }, onClick = {
+                        menuOpen = false
+                        importLauncher.launch("*/*")
+                    })
+                }
             }
         }
 
@@ -411,6 +372,7 @@ fun ExceptionsTab() {
             shadowElevation = 0.dp
         ) {
             when (pane) {
+                ExceptionsPane.Presets -> PresetList(rules, appsList, settingsStore, current)
                 ExceptionsPane.Routes -> {
                     Column(modifier = Modifier.fillMaxSize()) {
                         Row(
@@ -420,7 +382,7 @@ fun ExceptionsTab() {
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
-                                "${bypassRules.size} / ${BypassRoutes.MAX_RULES}",
+                                "Свои сайты · ${bypassRules.size} / ${BypassRoutes.MAX_RULES}",
                                 style = MaterialTheme.typography.labelLarge.copy(
                                     fontWeight = FontWeight.Medium,
                                     letterSpacing = 0.2.sp
@@ -477,7 +439,7 @@ fun ExceptionsTab() {
                                 contentAlignment = Alignment.Center
                             ) {
                                 Text(
-                                    "Список пуст\nДобавьте домен или IP",
+                                    "Добавьте домен или IP\nСайты из пресетов показаны отдельно",
                                     textAlign = TextAlign.Center,
                                     color = colors.onSurfaceVariant.copy(alpha = 0.7f),
                                     style = MaterialTheme.typography.bodyMedium
@@ -514,67 +476,26 @@ fun ExceptionsTab() {
                                 .padding(horizontal = 14.dp, vertical = 14.dp)
                         )
 
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 18.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
-                                Text(
-                                    "Режим для приложений",
-                                    style = MaterialTheme.typography.titleSmall,
-                                    fontWeight = FontWeight.Medium
-                                )
-                                Text(
-                                    if (isWhitelist) "Только выбранные приложения идут через VPN"
-                                    else "Выбранные приложения работают напрямую без VPN",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = colors.onSurfaceVariant
-                                )
-                            }
-                            SingleChoiceSegmentedButtonRow {
-                                SegmentedButton(
-                                    selected = !isWhitelist,
-                                    onClick = {
-                                        if (isWhitelist) {
+                        Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
+                            SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+                                listOf("Без VPN", "Только VPN").forEachIndexed { index, title ->
+                                    val only = index == 1
+                                    SegmentedButton(
+                                        selected = isWhitelist == only,
+                                        onClick = {
                                             scope.launch {
-                                                settingsStore.saveExceptionsMode(false)
-                                                delay(300)
+                                                settingsStore.saveExceptionsMode(only)
                                                 TunnelManager.reloadWireGuard()
                                             }
-                                        }
-                                    },
-                                    enabled = isMigrationReady,
-                                    shape = SegmentedButtonDefaults.itemShape(0, 2),
-                                    colors = SegmentedButtonDefaults.colors(
-                                        activeContainerColor = colors.primary,
-                                        activeContentColor = colors.onPrimary,
-                                        inactiveContainerColor = Color.Transparent,
-                                        inactiveContentColor = colors.onSurfaceVariant
-                                    )
-                                ) { Text("Мимо VPN", style = MaterialTheme.typography.labelSmall, maxLines = 1) }
-                                SegmentedButton(
-                                    selected = isWhitelist,
-                                    onClick = {
-                                        if (!isWhitelist) {
-                                            scope.launch {
-                                                settingsStore.saveExceptionsMode(true)
-                                                delay(300)
-                                                TunnelManager.reloadWireGuard()
-                                            }
-                                        }
-                                    },
-                                    enabled = isMigrationReady,
-                                    shape = SegmentedButtonDefaults.itemShape(1, 2),
-                                    colors = SegmentedButtonDefaults.colors(
-                                        activeContainerColor = colors.primary,
-                                        activeContentColor = colors.onPrimary,
-                                        inactiveContainerColor = Color.Transparent,
-                                        inactiveContentColor = colors.onSurfaceVariant
-                                    )
-                                ) { Text("Только VPN", style = MaterialTheme.typography.labelSmall, maxLines = 1) }
+                                        },
+                                        enabled = isMigrationReady,
+                                        shape = SegmentedButtonDefaults.itemShape(index, 2)
+                                    ) { Text(title, style = MaterialTheme.typography.labelMedium) }
+                                }
                             }
+                            Text(if (isWhitelist) "Только выбранные приложения используют VPN. Для остальных виден IP провайдера."
+                                else "Выбранные приложения целиком работают без VPN.",
+                                style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
                         }
 
                         Row(
@@ -600,6 +521,8 @@ fun ExceptionsTab() {
                             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                                 CircularProgressIndicator(modifier = Modifier.size(28.dp), strokeWidth = 2.dp)
                             }
+                        } else if (filteredApps.isEmpty()) {
+                            Text("Приложения не найдены", Modifier.padding(16.dp), color = colors.onSurfaceVariant)
                         } else {
                             LazyColumn(
                                 state = rememberLazyListState(),
@@ -607,7 +530,7 @@ fun ExceptionsTab() {
                                 contentPadding = PaddingValues(bottom = 12.dp)
                             ) {
                                 items(filteredApps, key = { it.packageName }) { app ->
-                                    val isSelected = selectedPackages.contains(app.packageName)
+                                    val isSelected = app.packageName in checked
                                     AppRow(
                                         app = app,
                                         isSelected = isSelected,
@@ -618,6 +541,9 @@ fun ExceptionsTab() {
                                                 selectedPackages + app.packageName
                                             }
                                             scope.launch {
+                                                if (app.packageName in rules.presetApps) {
+                                                    settingsStore.enablePresetEntry("app/" + app.packageName, false)
+                                                }
                                                 settingsStore.saveExcludedApps(newList.joinToString(","))
                                                 TunnelManager.reloadWireGuard()
                                             }
@@ -670,7 +596,7 @@ fun ExceptionsTab() {
                     Spacer(Modifier.height(4.dp))
                     ScopeRadio(
                         label = "Всё",
-                        subtitle = "Сайты и приложения",
+                        subtitle = "Свои сайты и приложения без пресетов",
                         selected = exportScope == BypassShare.Scope.All,
                         onClick = { exportScope = BypassShare.Scope.All }
                     )
@@ -739,7 +665,7 @@ fun ExceptionsTab() {
                     Spacer(Modifier.height(4.dp))
                     ScopeRadio(
                         label = "Всё",
-                        subtitle = "Сайты и приложения",
+                        subtitle = "Свои сайты и приложения без пресетов",
                         selected = importScope == BypassShare.Scope.All,
                         enabled = peek?.hasRoutes == true && peek.hasApps,
                         onClick = { importScope = BypassShare.Scope.All }
@@ -780,7 +706,7 @@ fun ExceptionsTab() {
                                     chosen == BypassShare.Scope.Routes
                                 ) {
                                     withContext(Dispatchers.IO) {
-                                        val raw = settingsStore.bypassRoutes.first()
+                                        val raw = settingsStore.directRules.first().raw
                                         BypassRoutes.buildAllowedIps(raw, context)
                                     }
                                 } else null
@@ -790,7 +716,7 @@ fun ExceptionsTab() {
                                     pane = ExceptionsPane.Routes
                                     bypassHint = when {
                                         bypassBuild?.unresolved?.isNotEmpty() == true ->
-                                            "Не резолвится: ${bypassBuild.unresolved.take(2).joinToString()}"
+                                            "Не удалось найти адрес для ${bypassBuild.unresolved.take(2).joinToString()}"
                                         bypassBuild?.truncated == true ->
                                             "Список урезан — слишком много адресов"
                                         else -> null

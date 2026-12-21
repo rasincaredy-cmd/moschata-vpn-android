@@ -102,6 +102,17 @@ object TunnelManager {
     /** true с момента нажатия «Подключить» до запуска Go-процесса или ошибки/отмены. */
     val isConnecting = MutableStateFlow(false)
     /** Epoch ms когда текущий Go-процесс стал running; 0 если не подключён. */
+    val attemptSince = MutableStateFlow(0L)
+    val stage = MutableStateFlow(ConnectionStage.PREPARE)
+    val socksOnly = MutableStateFlow(false)
+
+    private fun beginAttempt(reuse: Boolean = false) {
+        attemptSince.value = android.os.SystemClock.elapsedRealtime()
+        stage.value = ConnectionStage.PREPARE
+        if (!reuse) AppliedRules.current.value = null
+        lastFatalError.value = null
+    }
+
     val connectedSinceMs = MutableStateFlow(0L)
     val logs = MutableStateFlow<List<LogEntry>>(emptyList())
     val unreadErrorCount = MutableStateFlow(0)
@@ -185,6 +196,7 @@ object TunnelManager {
     /** Сразу показывает статус на вкладке «Логи», ещё до старта сервиса / VK auth. */
     fun beginConnecting(hint: String = "Подключение…") {
         if (running.value) return
+        if (!isConnecting.value) beginAttempt()
         connectingStartedAtMs = System.currentTimeMillis()
         isConnecting.value = true
         stats.value = hint
@@ -325,6 +337,8 @@ object TunnelManager {
         val appContext = context.applicationContext // Защита от Memory Leak
         
         if (!isSwitching) {
+            if (!isConnecting.value) beginAttempt()
+            socksOnly.value = params.isSocksMode && !params.isRawTunMode
             clearLogs()
             lastFatalError.value = null
             vkAnonDisabledPrompt.value = false
@@ -688,6 +702,7 @@ object TunnelManager {
                 }
 
                 setConnectionPipelineCurrent(ConnectionStep.DNS)
+                stage.value = ConnectionStage.DNS
                 var dnsProbe = GoDnsProbe.check(params.goDnsArg, networkDns = networkDns)
                 if (isSwitching && !dnsProbe.reachable) {
                     for (attempt in 2..4) {
@@ -746,11 +761,13 @@ object TunnelManager {
                     return@launch
                 } else {
                     updateLog("go_dns_precheck_ok", "[СЕТЬ] DNS доступен: ${dnsProbe.statusText}", 1, false)
+                    stage.value = ConnectionStage.PREPARE
                     advanceConnectionPipeline(ConnectionStep.DNS, ConnectionStep.VK)
                 }
 
                 if (requiresVkAccountLogin(params.vkAuthMode)) {
                     try {
+                        stage.value = ConnectionStage.VK
                         stats.value = "VK: вход в звонок…"
                         updateLog("vk_auth_start", "[VK Auth] Вход в звонок…", 5, false)
                         setConnectionPipelineCurrent(ConnectionStep.VK)
@@ -830,6 +847,7 @@ object TunnelManager {
                 if (isSwitching) {
                     handleSwitchingStartFailed("Критическая ошибка: ${e.message}")
                 } else {
+                    lastFatalError.value = "Не удалось запустить подключение."
                     updateLog("critical_start_error", "Критическая ошибка запуска: ${e.message}", 99, true)
                     e.printStackTrace()
                     finishConnectingFailed()
@@ -924,6 +942,7 @@ object TunnelManager {
                     // Чистим лог от даты из Go (например, "2023/10/24 12:34:56.123456 [ВОРКЕР...")
                     val msgPrefixReplaced = line.replace(Regex("^\\d{4}/\\d{2}/\\d{2}\\s\\d{2}:\\d{2}:\\d{2}(\\.\\d+)?\\s"), "")
                     val lineTrim = msgPrefixReplaced.trim()
+                    if (!running.value && isConnecting.value) stage.update { it.after(lineTrim) }
 
                     // SOCKS IPv6: туннель только IPv4 — клиент сам уйдёт на A-запись.
                     if (isBenignSocksIpv6Noise(lineTrim)) {
@@ -1425,9 +1444,11 @@ object TunnelManager {
                                 launch(Dispatchers.Main) {
                                     try {
                                         if (!current()) return@launch
+                                        stage.value = ConnectionStage.ROUTES
                                         RawTunEngine.start(rawCtx, ip, dnsCsv, mtu, rawTunSockName)
                                         if (!current()) return@launch
                                         check(RawTunEngine.isReady()) { "Интерфейс VPN недоступен" }
+                                        stage.value = ConnectionStage.VERIFY
                                         startup.localReady(ConnectionStep.RAW)
                                         markConnectionPipelineCompleted(ConnectionStep.RAW)
                                         updateLog("rawtun_addr", "[RAW] TUN адрес: $ip (MTU $mtu)", 1, false)
@@ -1501,6 +1522,7 @@ object TunnelManager {
                                         keepWireGuardOnNextConfig = false
                                         preservedWireGuardConfig = null
                                         if (!keepExisting) {
+                                            stage.value = ConnectionStage.ROUTES
                                             helper.startTunnel(configStr)
                                         } else {
                                             updateLog("network_wg_kept", "[VPN] WireGuard-интерфейс сохранён при перезапуске транспорта", 1, false)
@@ -1509,6 +1531,7 @@ object TunnelManager {
                                         check(helper.watchdogState() == WireGuardHelper.WatchdogState.UP) {
                                             "Интерфейс WireGuard недоступен"
                                         }
+                                        stage.value = ConnectionStage.VERIFY
                                         startup.localReady(ConnectionStep.VPN)
                                         markConnectionPipelineCompleted(ConnectionStep.VPN)
                                     } catch (e: Exception) {
@@ -1672,6 +1695,7 @@ object TunnelManager {
         watchdogJob?.cancel()
         watchdogJob = scope.launch {
             var zeroWorkersSince = 0L
+            var waitingSince = android.os.SystemClock.elapsedRealtime()
             delay(3_000) // Быстрая начальная проверка, пока идёт соединение
             while (isActive && (running.value || isConnecting.value)) {
                 val proc = process
@@ -1691,6 +1715,15 @@ object TunnelManager {
                         reconnectAll("процесс упал")
                     }
                     return@launch // startWatchdog будет перезапущен из start()
+                }
+
+                // Bound startup even if the optional log diagram is hidden or no stats arrive.
+                val elapsed = android.os.SystemClock.elapsedRealtime()
+                if (ManlCaptchaWebViewManager.isCaptchaPending) waitingSince = elapsed
+                if (!params.isAmneziaWgDirect && isConnecting.value && !running.value &&
+                    elapsed - waitingSince >= 45_000L) {
+                    handleCriticalError("Время ожидания истекло. " + stage.value.description)
+                    return@launch
                 }
 
                 // Детекция зомби: процесс жив, но 0 воркеров
@@ -1837,6 +1870,7 @@ object TunnelManager {
                 }
                 lastReconnectAtMs = now
 
+                beginAttempt(reuse = true)
                 isReconnecting.value = true
                 transportRestartInProgress = true
                 updateLog("reconnect", "🔄 Переподключение ($reason)...", 50, false)
@@ -2130,7 +2164,7 @@ object TunnelManager {
         currentParams?.connectionMode?.let { SettingsStore.normalizeConnectionMode(it) }
 
     fun reloadWireGuard() {
-        if (running.value && currentParams?.isSocksMode != true) {
+        if (running.value && currentParams?.isSocksMode == false && currentParams?.isAmneziaWgDirect == false) {
             scope.launch {
                 wgHelper?.reloadTunnel()
             }
@@ -2446,6 +2480,8 @@ object TunnelManager {
     }
 
     private fun onPipelineStepTimeout(step: ConnectionStep, timeoutMs: Long = pipelineTimeoutFor(step)) {
+        if (running.value || !isConnecting.value) return
+        lastFatalError.value = "Время ожидания истекло. " + stage.value.description
         cancelPipelineStepTimeout()
         pipelineHideJob?.cancel()
         pipelineHideJob = null

@@ -8,6 +8,7 @@ import android.os.Build
 import android.util.Log
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -65,6 +66,7 @@ object RawTunEngine {
 
                 val existingTun = vpn.currentTunFd()
                 val canReuseTun = reuseTunOnNextStart &&
+                    AppliedRules.current.value?.rules == SettingsStore(vpn.applicationContext).directRules.first() &&
                     existingTun?.fileDescriptor?.valid() == true &&
                     activeIp == ip &&
                     activeDnsCsv == dnsCsv &&

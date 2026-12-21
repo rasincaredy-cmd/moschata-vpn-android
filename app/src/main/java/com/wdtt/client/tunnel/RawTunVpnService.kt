@@ -88,8 +88,23 @@ class RawTunVpnService : VpnService() {
             }.onFailure { diag("Builder.addDnsServer($dnsServer) FAILED: ${it}", isError = true) }
         }
 
-        applyAppFilters(builder)
-        applyBypassRoutes(builder)
+        val rules = runBlocking(Dispatchers.IO) {
+            val store = SettingsStore(applicationContext)
+            store.migrateLegacyWhitelistMode()
+            store.directRules.first()
+        }
+        val installed = rules.apps.filter { it != packageName && isInstalled(it) }.toSet()
+        if (rules.whitelist) {
+            check(installed.isNotEmpty()) { "Выберите приложения для VPN" }
+            installed.forEach { builder.addAllowedApplication(it) }
+        } else {
+            (installed + packageName).forEach { builder.addDisallowedApplication(it) }
+        }
+        val routes = BypassRoutes.buildAllowedIps(rules.raw, applicationContext)
+        routes.allowedIps.split(',').forEach {
+            val cidr = it.trim()
+            builder.addRoute(cidr.substringBefore('/'), cidr.substringAfter('/').toInt())
+        }
 
         closeTun()
         diag("Calling Builder.establish()...")
@@ -104,6 +119,7 @@ class RawTunVpnService : VpnService() {
             error("android: VpnService.Builder.establish() failed")
         }
         tunFd = pfd
+        AppliedRules.current.value = AppliedRules(rules, installed, routes)
         diag("Raw TUN established OK: fd=${pfd.fd} ip=$ip mtu=$mtu")
         Log.i(TAG, "Raw TUN established fd=${pfd.fd} ip=$ip mtu=$mtu")
         return pfd
@@ -112,126 +128,6 @@ class RawTunVpnService : VpnService() {
     private fun diag(message: String, isError: Boolean = false) {
         Log.i(TAG, message)
         runCatching { TunnelManager.addRawDiagLog(message, isError) }
-    }
-
-    /**
-     * Обход/исключения сайтов: в отличие от WireGuard (AllowedIPs можно
-     * поменять на лету без разрыва туннеля), здесь список читается только
-     * при подъёме TUN — VpnService.Builder не поддерживает изменение
-     * маршрутов уже установленного интерфейса. Если список меняют при
-     * активном Raw-туннеле, применится только при следующем подключении.
-     */
-    private fun applyBypassRoutes(builder: Builder) {
-        if (FORCE_FULL_TUNNEL) {
-            diag("FORCE_FULL_TUNNEL: игнорирую bypass routes — 0.0.0.0/0")
-            runCatching {
-                builder.addRoute("0.0.0.0", 0)
-                diag("Builder.addRoute(0.0.0.0/0) OK (FORCE_FULL_TUNNEL)")
-            }.onFailure { diag("Builder.addRoute(0.0.0.0/0) FAILED: ${it}", isError = true) }
-            return
-        }
-        val store = SettingsStore(applicationContext)
-        val raw = runBlocking(Dispatchers.IO) { store.bypassRoutes.first() }
-        diag("Bypass routes raw setting: ${if (raw.isBlank()) "(empty)" else raw}")
-        if (raw.isBlank()) {
-            runCatching {
-                builder.addRoute("0.0.0.0", 0)
-                diag("Builder.addRoute(0.0.0.0/0) OK (no bypass configured)")
-            }.onFailure { diag("Builder.addRoute(0.0.0.0/0) FAILED: ${it}", isError = true) }
-            return
-        }
-        val result = BypassRoutes.buildAllowedIps(raw, applicationContext)
-        diag("BypassRoutes.buildAllowedIps: excludeCount=${result.excludeCount} truncated=${result.truncated} unresolved=${result.unresolved}")
-        if (result.unresolved.isNotEmpty()) {
-            Log.w(TAG, "Bypass unresolved: ${result.unresolved.joinToString()}")
-        }
-        if (result.truncated) {
-            Log.w(TAG, "Bypass routes truncated (excludes=${result.excludeCount})")
-        }
-        var added = 0
-        var failed = 0
-        for (entry in result.allowedIps.split(',')) {
-            val cidr = entry.trim()
-            if (cidr.isEmpty()) continue
-            val slash = cidr.indexOf('/')
-            if (slash < 0) continue
-            val address = cidr.substring(0, slash)
-            val prefixLen = cidr.substring(slash + 1).toIntOrNull() ?: continue
-            val addResult = runCatching { builder.addRoute(address, prefixLen) }
-            if (addResult.isSuccess) {
-                added++
-            } else {
-                failed++
-                diag("Builder.addRoute($address/$prefixLen) FAILED: ${addResult.exceptionOrNull()}", isError = true)
-            }
-        }
-        diag("Bypass routes applied: added=$added failed=$failed")
-        if (added == 0) {
-            // Полный список маршрутов не применился (например, весь IPv4 был
-            // исключён или разбор не удался) — без этого TUN вообще не
-            // маршрутизирует трафик, откатываемся на полный туннель.
-            Log.w(TAG, "Bypass routes produced 0 usable routes, falling back to 0.0.0.0/0")
-            diag("0 usable bypass routes — falling back to 0.0.0.0/0", isError = true)
-            runCatching { builder.addRoute("0.0.0.0", 0) }
-                .onFailure { diag("Fallback Builder.addRoute(0.0.0.0/0) FAILED: ${it}", isError = true) }
-        } else {
-            BypassRoutes.noteAppliedAllowedIps(result.allowedIps)
-        }
-    }
-
-    private fun applyAppFilters(builder: Builder) {
-        if (FORCE_FULL_TUNNEL) {
-            diag("FORCE_FULL_TUNNEL: игнорирую фильтр приложений — весь трафик через туннель")
-            val transport = setOf(packageName, "com.vkontakte.android", "com.vk.calls")
-            for (pkg in transport) {
-                if (isInstalled(pkg)) {
-                    val r = runCatching { builder.addDisallowedApplication(pkg) }
-                    if (r.isFailure) diag("addDisallowedApplication($pkg) FAILED: ${r.exceptionOrNull()}", isError = true)
-                }
-            }
-            return
-        }
-        val store = SettingsStore(applicationContext)
-        val (packages, isWhitelist) = runBlocking(Dispatchers.IO) {
-            store.migrateLegacyWhitelistMode()
-            val saved = store.excludedApps.first()
-            val white = store.isWhitelist.first()
-            saved to white
-        }
-        val userSelected = packages.split(',').map { it.trim() }.filter { it.isNotEmpty() }.toSet()
-        val transport = setOf(
-            packageName,
-            "com.vkontakte.android",
-            "com.vk.calls",
-        )
-        diag("App filters: isWhitelist=$isWhitelist userSelected=$userSelected transport=$transport")
-
-        if (isWhitelist) {
-            val installed = userSelected.filter { it !in transport && isInstalled(it) }
-            diag("Whitelist mode: installed selected apps = $installed")
-            if (installed.isEmpty()) {
-                Log.w(TAG, "whitelist empty — excluding only transport packages")
-                diag("Whitelist empty — excluding only transport packages (fail-open: full traffic will tunnel)", isError = true)
-                for (pkg in transport) {
-                    if (isInstalled(pkg)) {
-                        val r = runCatching { builder.addDisallowedApplication(pkg) }
-                        if (r.isFailure) diag("addDisallowedApplication($pkg) FAILED: ${r.exceptionOrNull()}", isError = true)
-                    }
-                }
-            } else {
-                for (pkg in installed) {
-                    val r = runCatching { builder.addAllowedApplication(pkg) }
-                    if (r.isFailure) diag("addAllowedApplication($pkg) FAILED: ${r.exceptionOrNull()}", isError = true)
-                }
-            }
-        } else {
-            for (pkg in transport + userSelected) {
-                if (isInstalled(pkg)) {
-                    val r = runCatching { builder.addDisallowedApplication(pkg) }
-                    if (r.isFailure) diag("addDisallowedApplication($pkg) FAILED: ${r.exceptionOrNull()}", isError = true)
-                }
-            }
-        }
     }
 
     private fun isInstalled(pkg: String): Boolean = try {

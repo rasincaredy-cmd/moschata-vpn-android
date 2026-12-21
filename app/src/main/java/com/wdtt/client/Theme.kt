@@ -133,22 +133,24 @@ private val IndigoLightColorScheme = lightColorScheme(
 )
 
 private val IndigoDarkColorScheme = darkColorScheme(
-    primary = Color(0xFFC4C0FF),
-    onPrimary = Color(0xFF2D2A5B),
-    primaryContainer = Color(0xFF434073),
+    primary = Color(0xFFBB9AF9),
+    onPrimary = Color(0xFF1C132D),
+    primaryContainer = Color(0xFF30273F),
     onPrimaryContainer = Color(0xFFE2DFFF),
-    secondary = Color(0xFFC4C0FF),
-    onSecondary = Color(0xFF2D2A5B),
-    secondaryContainer = Color(0xFF434073),
+    secondary = Color(0xFFBB9AF9),
+    onSecondary = Color(0xFF1C132D),
+    secondaryContainer = Color(0xFF30273F),
     onSecondaryContainer = Color(0xFFE2DFFF),
-    background = Color(0xFF131316),
-    onBackground = Color(0xFFE4E1E6),
-    surface = Color(0xFF1B1B1F),
-    onSurface = Color(0xFFC8C5D0),
-    surfaceVariant = Color(0xFF47464F),
-    onSurfaceVariant = Color(0xFFC8C5D0),
+    background = Color(0xFF101012),
+    onBackground = Color(0xFFF7F7FA),
+    surface = Color(0xFF19191D),
+    onSurface = Color(0xFFF7F7FA),
+    surfaceContainerLow = Color(0xFF19191D),
+    surfaceContainer = Color(0xFF222228),
+    surfaceVariant = Color(0xFF303036),
+    onSurfaceVariant = Color(0xFFADAEB9),
     outline = Color(0xFF918F9A),
-    outlineVariant = Color(0xFF47464F),
+    outlineVariant = Color(0xFF303036),
 )
 
 private val ForestLightColorScheme = lightColorScheme(

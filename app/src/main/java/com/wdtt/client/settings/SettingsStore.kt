@@ -9,6 +9,7 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -170,6 +171,9 @@ class SettingsStore(context: Context) {
         private val IS_WHITELIST = booleanPreferencesKey("is_whitelist")
         private val SPLIT_TUNNEL_WHITELIST_MIGRATED = booleanPreferencesKey("split_tunnel_whitelist_migrated")
         /** Обход VPN: IP/CIDR/wildcard/домены, по одному на строку. */
+        private val SPLIT_ENABLED = booleanPreferencesKey("split_enabled")
+        private val PRESETS_ENABLED = booleanPreferencesKey("ru_presets_enabled")
+        private val PRESET_DISABLED = stringSetPreferencesKey("ru_preset_disabled")
         private val BYPASS_ROUTES = stringPreferencesKey("bypass_routes")
 
         // ═══ Theme Mode ═══
@@ -503,6 +507,39 @@ class SettingsStore(context: Context) {
 
     // ═══ VPN Exclusions Mode ═══
     val isWhitelist: Flow<Boolean> = dataStore.data.map { it[IS_WHITELIST] ?: false }
+    val directRules = dataStore.data.map { prefs ->
+        DirectRules(
+            enabled = !FORCE_FULL_TUNNEL && (prefs[SPLIT_ENABLED] ?: true),
+            presets = prefs[PRESETS_ENABLED] ?: true,
+            disabled = prefs[PRESET_DISABLED].orEmpty(),
+            manualSites = BypassRoutes.limitRules(BypassRoutes.parseRules(prefs[BYPASS_ROUTES].orEmpty())),
+            manualApps = prefs[EXCLUDED_APPS].orEmpty().split(',').map { it.trim() }.filter { it.isNotBlank() }.toSet(),
+            onlySelected = prefs[IS_WHITELIST] ?: false,
+        )
+    }
+
+    suspend fun enableSplit(enabled: Boolean) {
+        dataStore.edit { it[SPLIT_ENABLED] = enabled }
+    }
+
+    suspend fun enablePresets(enabled: Boolean) {
+        dataStore.edit { it[PRESETS_ENABLED] = enabled }
+    }
+
+    suspend fun enablePresetEntry(key: String, enabled: Boolean) {
+        dataStore.edit {
+            val disabled = it[PRESET_DISABLED].orEmpty()
+            it[PRESET_DISABLED] = if (enabled) disabled - key else disabled + key
+        }
+    }
+
+    suspend fun resetPresets() {
+        dataStore.edit {
+            it.remove(PRESET_DISABLED)
+            it[PRESETS_ENABLED] = true
+        }
+    }
+
     val bypassRoutes: Flow<String> = dataStore.data.map { it[BYPASS_ROUTES] ?: "" }
 
     // ═══ Theme Mode ═══
@@ -1014,9 +1051,7 @@ class SettingsStore(context: Context) {
                 .getInstalledApplications(PackageManager.GET_META_DATA)
                 .map { it.packageName }
                 .filter {
-                    it != appContext.packageName &&
-                        !it.contains("vkontakte") &&
-                        !it.contains("vk.calls")
+                    it != appContext.packageName
                 }
                 .toSet()
         }.getOrDefault(emptySet())

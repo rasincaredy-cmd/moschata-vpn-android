@@ -10,42 +10,14 @@ import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
 import java.net.URL
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import kotlin.random.Random
 
-/**
- * A-резолв для обхода VPN: ответы нескольких резолверов объединяются.
- * «DNS для VK» и публичные CF/Google/Quad9 могут отдавать разные A,
- * а браузер ходит своим DNS — нужны все IP, иначе сайт уйдёт в туннель.
- */
+/** Для исключений используем только выбранные в приложении серверы DNS. */
 object AppDnsResolver {
     private const val TAG = "AppDnsResolver"
     private const val DNS_PORT = 53
     private val dnsMessageType = "application/dns-message".toMediaType()
-
-    private const val PROBE_HOST = "example.com"
-    private const val UDP_PROBE_TIMEOUT_MS = 600
-    private const val UDP_PROBE_TTL_MS = 30_000L
-
-    private val udpReachabilityCache =
-        ConcurrentHashMap<String, Pair<Long, Boolean>>() // serverIp -> (checkedAtMs, reachable)
-
-    /** Доп. UDP DNS: браузер часто резолвит не через «DNS для VK». */
-    private val bypassExtraUdpServers = listOf("1.1.1.1", "8.8.8.8")
-
-    private fun isUdpServerReachable(serverIp: String): Boolean {
-        val now = System.currentTimeMillis()
-        val cached = udpReachabilityCache[serverIp]
-        if (cached != null && now - cached.first < UDP_PROBE_TTL_MS) return cached.second
-
-        val reachable = runCatching {
-            queryUdpA(serverIp, PROBE_HOST, UDP_PROBE_TIMEOUT_MS).isNotEmpty()
-        }.getOrDefault(false)
-
-        udpReachabilityCache[serverIp] = now to reachable
-        return reachable
-    }
 
     fun lookupAForBypass(goDnsArg: String, hostname: String, timeoutMs: Int = 2500): Set<Ipv4Cidr> {
         val host = hostname.trim().trimEnd('.').lowercase()
@@ -56,21 +28,16 @@ object AppDnsResolver {
             SettingsStore.goDnsDisplayFromArg(goDnsArg).preset
         ) || goDnsArg.trim().startsWith("doh:", ignoreCase = true)
 
+        if (goDnsArg == "operator") {
+            return InetAddress.getAllByName(host)
+                .filterIsInstance<java.net.Inet4Address>().map { Ipv4Cidr.fromAddress(it.address) }.toSet()
+        }
         if (isDoh) {
             out.addAll(lookupViaDoh(goDnsArg, host, timeoutMs))
         } else {
             out.addAll(lookupViaUdp(goDnsArg, host, timeoutMs))
         }
 
-        for (server in bypassExtraUdpServers) {
-            if (!isUdpServerReachable(server)) continue
-            val addrs = runCatching { queryUdpA(server, host, timeoutMs) }
-                .onFailure { Log.w(TAG, "bypass UDP $server failed for $host: ${it.message}") }
-                .getOrDefault(emptySet())
-            out.addAll(addrs)
-        }
-
-        Log.d(TAG, "bypass $host → ${out.joinToString { it.toString() }.ifEmpty { "(empty)" }}")
         return out
     }
 
@@ -123,11 +90,11 @@ object AppDnsResolver {
             .ifEmpty { SettingsStore.goDnsDisplay("yandex").servers }
         val out = linkedSetOf<Ipv4Cidr>()
         for (server in servers) {
-            if (!isUdpServerReachable(server)) continue
             val addrs = runCatching { queryUdpA(server, hostname, timeoutMs) }
                 .onFailure { Log.w(TAG, "UDP DNS $server failed for $hostname: ${it.message}") }
                 .getOrDefault(emptySet())
             out.addAll(addrs)
+            if (out.isNotEmpty() || Thread.currentThread().isInterrupted) break
         }
         return out
     }
@@ -140,6 +107,7 @@ object AppDnsResolver {
                 .onFailure { Log.w(TAG, "DoH $endpoint failed for $hostname: ${it.message}") }
                 .getOrDefault(emptySet())
             out.addAll(addrs)
+            if (out.isNotEmpty() || Thread.currentThread().isInterrupted) break
         }
         return out
     }

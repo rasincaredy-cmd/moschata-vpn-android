@@ -70,39 +70,15 @@ class WireGuardHelper(context: Context) {
             }
             builder.parsePrivateKey(parsedConfig.`interface`.keyPair.privateKey.toBase64())
 
-            // WDTT and VK calls must stay outside the VPN transport path.
             val settingsStore = SettingsStore(appContext)
             settingsStore.migrateLegacyWhitelistMode()
-            if (FORCE_FULL_TUNNEL) {
-                Log.w("WG", "FORCE_FULL_TUNNEL: игнорирую фильтр приложений — весь трафик через туннель")
-                val transportOnly = setOf(appContext.packageName, "com.vkontakte.android", "com.vk.calls")
-                    .filter { it.isInstalledPackage() }
-                    .toSet()
-                if (transportOnly.isNotEmpty()) {
-                    builder.excludeApplications(transportOnly)
-                }
+            val rules = settingsStore.directRules.first()
+            val installed = rules.apps.filter { it != appContext.packageName && it.isInstalledPackage() }.toSet()
+            if (rules.whitelist) {
+                if (installed.isEmpty()) throw IllegalStateException(EMPTY_WHITELIST_MESSAGE)
+                builder.includeApplications(installed)
             } else {
-                val savedExcluded = settingsStore.excludedApps.first()
-                val isWhitelist = settingsStore.isWhitelist.first()
-                val userSelected = savedExcluded.split(",").filter { it.isNotEmpty() }.toSet()
-                val transportPackages = setOf(appContext.packageName, "com.vkontakte.android", "com.vk.calls")
-
-                if (isWhitelist) {
-                    val installedIncluded = userSelected
-                        .filter { it !in transportPackages && it.isInstalledPackage() }
-                        .toSet()
-                    if (installedIncluded.isEmpty()) {
-                        throw IllegalStateException(EMPTY_WHITELIST_MESSAGE)
-                    }
-                    builder.includeApplications(installedIncluded)
-                } else {
-                    val excluded = transportPackages.toMutableSet()
-                    excluded.addAll(userSelected)
-                    val installedExcluded = excluded.filter { it.isInstalledPackage() }.toSet()
-                    if (installedExcluded.isNotEmpty()) {
-                        builder.excludeApplications(installedExcluded)
-                    }
-                }
+                builder.excludeApplications(installed + appContext.packageName)
             }
 
             val newInterface = builder.build()
@@ -116,25 +92,8 @@ class WireGuardHelper(context: Context) {
                 if (peer.endpoint.isPresent) peerBuilder.parseEndpoint(peer.endpoint.get().toString())
                 if (peer.persistentKeepalive.isPresent) peerBuilder.parsePersistentKeepalive(peer.persistentKeepalive.get().toString())
             }
-            val bypassExcludeCount: Int
-            if (FORCE_FULL_TUNNEL) {
-                Log.w("WG", "FORCE_FULL_TUNNEL: игнорирую bypass routes — 0.0.0.0/0")
-                peerBuilder.parseAllowedIPs("0.0.0.0/0")
-                BypassRoutes.noteAppliedAllowedIps("0.0.0.0/0")
-                bypassExcludeCount = 0
-            } else {
-                val bypassRaw = settingsStore.bypassRoutes.first()
-                val bypass = BypassRoutes.buildAllowedIps(bypassRaw, appContext)
-                if (bypass.unresolved.isNotEmpty()) {
-                    Log.w("WG", "Bypass unresolved: ${bypass.unresolved.joinToString()}")
-                }
-                if (bypass.truncated) {
-                    Log.w("WG", "Bypass AllowedIPs truncated (excludes=${bypass.excludeCount})")
-                }
-                peerBuilder.parseAllowedIPs(bypass.allowedIps)
-                BypassRoutes.noteAppliedAllowedIps(bypass.allowedIps)
-                bypassExcludeCount = bypass.excludeCount
-            }
+            var routes = BypassRoutes.buildAllowedIps(rules.raw, appContext)
+            peerBuilder.parseAllowedIPs(routes.allowedIps)
 
             var finalConfig = Config.Builder()
                 .setInterface(newInterface)
@@ -148,7 +107,7 @@ class WireGuardHelper(context: Context) {
                 setTunnelUpWithRetry(nextTunnel, finalConfig)
             } catch (e: Exception) {
                 // Binder ~1MB: слишком длинный AllowedIPs после вычитания → полный туннель.
-                if (bypassExcludeCount > 0 && e.isTransactionTooLarge()) {
+                if (routes.excludeCount > 0 && e.isTransactionTooLarge()) {
                     Log.w("WG", "Bypass AllowedIPs too large for Binder, falling back to 0.0.0.0/0")
                     val fallbackPeer = Peer.Builder()
                     firstPeer.let { peer ->
@@ -160,7 +119,7 @@ class WireGuardHelper(context: Context) {
                         }
                     }
                     fallbackPeer.parseAllowedIPs("0.0.0.0/0")
-                    BypassRoutes.noteAppliedAllowedIps("0.0.0.0/0")
+                    routes = BypassRoutes.BuildResult("0.0.0.0/0", 0, emptyList(), true, incomplete = rules.sites)
                     finalConfig = Config.Builder()
                         .setInterface(newInterface)
                         .addPeer(fallbackPeer.build())
@@ -171,6 +130,8 @@ class WireGuardHelper(context: Context) {
                 }
             }
             sharedTunnel = nextTunnel
+            BypassRoutes.noteAppliedAllowedIps(routes.allowedIps)
+            AppliedRules.current.value = AppliedRules(rules, installed, routes)
             BypassRoutes.startAutoRefresh(TunnelManager.scope, appContext) {
                 TunnelManager.addNetworkLog("[ОБХОД] IP доменов изменились — обновляю маршруты VPN")
                 TunnelManager.reloadWireGuard()

@@ -39,168 +39,25 @@ fun WhiteListTestCard(
     val isChecking by WhiteListDetectorManager.isChecking.collectAsStateWithLifecycle()
     val tunnelRunning by TunnelManager.running.collectAsStateWithLifecycle()
 
-    val cardColor = when (report?.state) {
-        WhiteListDetector.NetworkState.FULL_INTERNET -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f)
-        WhiteListDetector.NetworkState.WHITELIST_ONLY -> MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.45f)
-        WhiteListDetector.NetworkState.NO_INTERNET -> MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
-        null -> MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f)
+    val status = when {
+        isChecking -> "Проверяем доступность сайтов…"
+        report?.state == WhiteListDetector.NetworkState.FULL_INTERNET -> "Сайты доступны"
+        report?.state == WhiteListDetector.NetworkState.WHITELIST_ONLY -> "Доступны только российские сервисы"
+        report?.state == WhiteListDetector.NetworkState.NO_INTERNET -> "Нет ответа от сайтов"
+        else -> "Проверить доступ к сайтам"
     }
-
-    val borderColor = when (report?.state) {
-        WhiteListDetector.NetworkState.FULL_INTERNET -> MaterialTheme.colorScheme.primary.copy(alpha = 0.3f)
-        WhiteListDetector.NetworkState.WHITELIST_ONLY -> MaterialTheme.colorScheme.error.copy(alpha = 0.5f)
-        else -> MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.25f)
-    }
-
-    Surface(
-        shape = RoundedCornerShape(20.dp),
-        color = cardColor,
-        border = androidx.compose.foundation.BorderStroke(1.dp, borderColor),
-        modifier = modifier.fillMaxWidth()
-    ) {
-        Column(
-            modifier = Modifier.padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            // Заголовок карточки
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(38.dp)
-                            .background(
-                                color = when (report?.state) {
-                                    WhiteListDetector.NetworkState.FULL_INTERNET -> MaterialTheme.colorScheme.primary
-                                    WhiteListDetector.NetworkState.WHITELIST_ONLY -> MaterialTheme.colorScheme.error
-                                    else -> MaterialTheme.colorScheme.secondary
-                                },
-                                shape = CircleShape
-                            ),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            imageVector = when (report?.state) {
-                                WhiteListDetector.NetworkState.FULL_INTERNET -> Icons.Filled.CheckCircle
-                                WhiteListDetector.NetworkState.WHITELIST_ONLY -> Icons.Filled.Warning
-                                WhiteListDetector.NetworkState.NO_INTERNET -> Icons.Filled.WifiOff
-                                null -> Icons.Filled.Shield
-                            },
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.surface,
-                            modifier = Modifier.size(20.dp)
-                        )
-                    }
-
-                    Column {
-                        Text(
-                            text = "Тест Белого Списка (БС)",
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.Bold
-                        )
-                        Text(
-                            text = when {
-                                isChecking -> "Проверка доступности сети..."
-                                report?.viaVpn == true && report?.state == WhiteListDetector.NetworkState.FULL_INTERNET ->
-                                    "🟢 Интернет через VPN работает"
-                                report?.state == WhiteListDetector.NetworkState.FULL_INTERNET -> "🟢 Свободный интернет"
-                                report?.state == WhiteListDetector.NetworkState.WHITELIST_ONLY -> "🔴 Активен Белый Список!"
-                                report?.state == WhiteListDetector.NetworkState.NO_INTERNET -> "⚪ Связь отсутствует"
-                                else -> "Проверка не выполнялась"
-                            },
-                            style = MaterialTheme.typography.bodySmall,
-                            color = when (report?.state) {
-                                WhiteListDetector.NetworkState.FULL_INTERNET -> MaterialTheme.colorScheme.primary
-                                WhiteListDetector.NetworkState.WHITELIST_ONLY -> MaterialTheme.colorScheme.error
-                                else -> MaterialTheme.colorScheme.onSurfaceVariant
-                            },
-                            fontWeight = FontWeight.SemiBold
-                        )
-                    }
-                }
-
-                if (report != null) {
-                    IconButton(
-                        onClick = onOpenDetails,
-                        modifier = Modifier.size(32.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.Info,
-                            contentDescription = "Подробности",
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(20.dp)
-                        )
-                    }
-                }
-            }
-
-            // Поясняющий текст
-            Text(
-                text = when {
-                    isChecking -> "Тестирование 27 контрольных сервисов (РФ и мировых)..."
-                    report?.viaVpn == true ->
-                        "Замер выполнен через включённый VPN (${report!!.externalProbes.count { it.isSuccess }}/${report!!.externalProbes.size} внешних). Для проверки сети оператора отключите VPN и повторите тест."
-                    report?.state == WhiteListDetector.NetworkState.FULL_INTERNET ->
-                        "Внешний интернет открыт (${report!!.externalProbes.count { it.isSuccess }}/${report!!.externalProbes.size} мировых сервисов). Для лучшей скорости используйте Обычный VPN (AmneziaWG)."
-                    report?.state == WhiteListDetector.NetworkState.WHITELIST_ONLY ->
-                        "Оператор заблокировал внешний интернет! Доступны только ресурсы РФ (${report!!.whitelistProbes.count { it.isSuccess }}/${report!!.whitelistProbes.size}). Рекомендуется включить «Обход БС»."
-                    report?.state == WhiteListDetector.NetworkState.NO_INTERNET ->
-                        "Нет доступа к внешним и российским серверам. Проверьте мобильную передачу данных."
-                    else ->
-                        "Проверьте, действует ли сейчас ограничение «Белый Список» у вашего оператора (проверка 27 сервисов)."
-                },
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-
-            // Кнопки действий
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Button(
-                    onClick = { WhiteListDetectorManager.runCheck(viaVpn = tunnelRunning) },
-                    enabled = !isChecking,
-                    modifier = Modifier.weight(1f),
-                    shape = RoundedCornerShape(12.dp)
-                ) {
-                    if (isChecking) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(16.dp),
-                            strokeWidth = 2.dp,
-                            color = MaterialTheme.colorScheme.onPrimary
-                        )
-                        Spacer(Modifier.width(8.dp))
-                        Text("Проверка…")
-                    } else {
-                        Icon(Icons.Filled.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text(if (report == null) "Проверить сеть" else "Повторить тест")
-                    }
-                }
-
-                if (report?.viaVpn != true &&
-                    report?.state == WhiteListDetector.NetworkState.WHITELIST_ONLY &&
-                    onSwitchToBypassMode != null
-                ) {
-                    FilledTonalButton(
-                        onClick = onSwitchToBypassMode,
-                        colors = ButtonDefaults.filledTonalButtonColors(
-                            containerColor = MaterialTheme.colorScheme.error,
-                            contentColor = MaterialTheme.colorScheme.onError
-                        ),
-                        shape = RoundedCornerShape(12.dp)
-                    ) {
-                        Text("Обход БС")
-                    }
-                }
-            }
+    Row(modifier.fillMaxWidth().padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f).clickable(onClick = onOpenDetails).padding(vertical = 8.dp, horizontal = 4.dp)) {
+            Text("Проверка сети", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+            Text(status, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        if (!isChecking && report?.state == WhiteListDetector.NetworkState.WHITELIST_ONLY &&
+            !tunnelRunning && onSwitchToBypassMode != null) {
+            TextButton(onClick = onSwitchToBypassMode) { Text("Обход") }
+        }
+        IconButton(onClick = { WhiteListDetectorManager.runCheck(viaVpn = tunnelRunning) }, enabled = !isChecking) {
+            if (isChecking) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+            else Icon(Icons.Filled.Refresh, "Повторить проверку", tint = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
 }
@@ -296,7 +153,7 @@ fun WhiteListDetailsSheet(
             }
 
             Button(
-                onClick = { WhiteListDetectorManager.runCheck() },
+                onClick = { WhiteListDetectorManager.runCheck(viaVpn = TunnelManager.running.value) },
                 enabled = !isChecking,
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(12.dp)

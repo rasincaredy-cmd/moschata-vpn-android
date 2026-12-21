@@ -6,18 +6,16 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import java.util.Locale
+import java.util.concurrent.Callable
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 /**
  * Правила обхода VPN: IP / CIDR / wildcard IP / домены.
@@ -30,8 +28,7 @@ import java.util.concurrent.ConcurrentHashMap
  *   ozon.ru
  *   *.ozon.ru   (резолвит ozon.ru и www.ozon.ru)
  *
- * Домены резолвятся несколькими DNS (настройка + CF/Google), иначе браузер
- * может получить другие A-записи и сайт всё равно пойдёт через VPN.
+ * Для доменов используем выбранный DNS. На всю очередь действует единый срок.
  */
 object BypassRoutes {
     private const val TAG = "BypassRoutes"
@@ -44,7 +41,9 @@ object BypassRoutes {
     private const val MAX_EXCLUDE_PREFIXES = 400
     /** Лимит префиксов AllowedIPs после вычитания. Больше → Binder/TransactionTooLarge. */
     private const val MAX_ALLOWED_PREFIXES = 2000
-    private const val MAX_PARALLEL_DNS_RULES = 12
+    private val dnsPool = Executors.newFixedThreadPool(16) { task ->
+        Thread(task, "direct-dns").apply { isDaemon = true }
+    }
 
     private val resolveCache = ConcurrentHashMap<String, Pair<Long, Set<Ipv4Cidr>>>()
     private const val RESOLVE_TTL_MS = 5 * 60 * 1000L
@@ -63,6 +62,7 @@ object BypassRoutes {
         val truncated: Boolean,
         /** Краткие строки «host → ip, ip» для подсказки в UI. */
         val resolvedPreview: List<String> = emptyList(),
+        val incomplete: List<String> = emptyList(),
     )
 
     fun parseRules(raw: String): List<String> {
@@ -79,18 +79,15 @@ object BypassRoutes {
 
     /** https://whoer.net/ru → whoer.net */
     fun normalizeRuleInput(raw: String): String {
-        var s = raw.trim()
-        if (s.isEmpty()) return s
-        if (s.startsWith("http://", ignoreCase = true) || s.startsWith("https://", ignoreCase = true)) {
-            s = runCatching {
-                android.net.Uri.parse(s).host?.trim().orEmpty()
-            }.getOrDefault("")
-            if (s.isEmpty()) return raw.trim()
-        } else if ('/' in s) {
-            s = s.substringBefore('/').trim()
-        }
-        return s.trim().trimEnd('.')
+        val input = raw.trim().lowercase(Locale.ROOT)
+        if ('/' in input && parseIpv4(input.substringBefore('/')) != null) return input
+        return input.removePrefix("https://").removePrefix("http://")
+            .substringBefore('/').substringBefore('?').substringBefore('#')
+            .replace(Regex(":\\d+$"), "").trimEnd('.')
     }
+
+    fun validRule(rule: String): Boolean =
+        parseRule(rule)?.all { it.prefixLen > 0 } ?: (domainLookupHosts(rule) != null)
 
     fun hasDomainRules(raw: String): Boolean {
         return parseRules(raw).any { parseRule(it) == null && domainLookupHosts(it) != null }
@@ -130,7 +127,7 @@ object BypassRoutes {
                         Log.d(TAG, "auto-refresh stopped (disabled in settings)")
                         break
                     }
-                    val raw = store.bypassRoutes.first()
+                    val raw = store.directRules.first().raw
                     if (!hasDomainRules(raw)) continue
                     val result = buildAllowedIps(raw, app)
                     val previous = lastAppliedAllowedIps
@@ -158,16 +155,15 @@ object BypassRoutes {
     }
 
     fun buildAllowedIps(rawRules: String, context: Context): BuildResult {
-        val rules = limitRules(parseRules(rawRules))
-        if (rules.isEmpty()) {
-            return BuildResult("0.0.0.0/0", 0, emptyList(), false)
-        }
-
-        val app = context.applicationContext
+        if (rawRules.isBlank()) return BuildResult("0.0.0.0/0", 0, emptyList(), false)
         val goDnsArg = runBlocking(Dispatchers.IO) {
-            SettingsStore(app).resolveGoDnsArg()
+            SettingsStore(context.applicationContext).resolveGoDnsArg()
         }
+        return buildRoutes(rawRules) { resolveHost(goDnsArg, it) }
+    }
 
+    internal fun buildRoutes(rawRules: String, resolve: (String) -> Set<Ipv4Cidr>): BuildResult {
+        val rules = parseRules(rawRules).take(MAX_RULES + russianServices.sumOf { it.sites.size })
         // Параллельный резолв всех доменных правил
         data class RuleResult(
             val rule: String,
@@ -175,24 +171,16 @@ object BypassRoutes {
             val isDomain: Boolean,
         )
 
-        val ruleResults: List<RuleResult> = runBlocking(Dispatchers.IO) {
-            coroutineScope {
-                val semaphore = Semaphore(MAX_PARALLEL_DNS_RULES)
-                rules.map { rule ->
-                    async {
-                        val parsed = parseRule(rule)
-                        if (parsed != null) {
-                            return@async RuleResult(rule, parsed, false)
-                        }
-                        val hosts = domainLookupHosts(rule)
-                            ?: return@async RuleResult(rule, null, false)
-                        val resolved = semaphore.withPermit {
-                            resolveHosts(goDnsArg, hosts)
-                        }
-                        RuleResult(rule, resolved.toList().ifEmpty { null }, true)
-                    }
-                }.awaitAll()
-            }
+        // A slow DNS must not hold up creation of the Android VPN interface.
+        val hosts = rules.filter { parseRule(it) == null }.flatMap { domainLookupHosts(it).orEmpty() }.distinct()
+        val queries = hosts.map { host -> Callable { resolve(host) } }
+        val answers = hosts.zip(dnsPool.invokeAll(queries, 2200L, TimeUnit.MILLISECONDS)).associate { (host, future) ->
+            host to runCatching { future.get() }.getOrDefault(emptySet())
+        }
+        val ruleResults = rules.map { rule ->
+            val literal = parseRule(rule)
+            val addresses = literal ?: domainLookupHosts(rule).orEmpty().flatMap { answers[it].orEmpty() }
+            RuleResult(rule, addresses.ifEmpty { null }, literal == null)
         }
 
         val excludes = linkedSetOf<Ipv4Cidr>()
@@ -201,10 +189,6 @@ object BypassRoutes {
         var truncated = false
 
         for (r in ruleResults) {
-            if (excludes.size >= MAX_EXCLUDE_PREFIXES) {
-                truncated = true
-                break
-            }
             if (r.cidrs == null) {
                 unresolved.add(r.rule)
                 continue
@@ -254,14 +238,21 @@ object BypassRoutes {
 
         if (allowed.isEmpty()) {
             Log.w(TAG, "Bypass rules excluded entire IPv4 space; falling back to 0.0.0.0/0")
-            return BuildResult("0.0.0.0/0", appliedExcludes, unresolved, true)
+            return BuildResult("0.0.0.0/0", 0, unresolved, true, incomplete = rules)
         }
 
         Log.d(
             TAG,
             "bypass excludes=${capped.size} applied=$appliedExcludes allowed=${allowed.size} unresolved=${unresolved.size} truncated=$truncated"
         )
+        val incomplete = if (!truncated) emptyList() else {
+            val applied = capped.take(appliedExcludes)
+            ruleResults.filter { result ->
+                result.cidrs?.any { address -> applied.none { it.contains(address) } } == true
+            }.map { it.rule }
+        }
         return BuildResult(
+            incomplete = incomplete,
             allowedIps = allowed.joinToString(", ") { it.toString() },
             excludeCount = appliedExcludes,
             unresolved = unresolved,
@@ -301,43 +292,19 @@ object BypassRoutes {
         return tld.any { it.isLetter() }
     }
 
-    private fun resolveHosts(goDnsArg: String, hosts: List<String>): Set<Ipv4Cidr> {
+    private fun resolveHost(goDnsArg: String, host: String): Set<Ipv4Cidr> {
         val now = System.currentTimeMillis()
-        val out = linkedSetOf<Ipv4Cidr>()
-        for (host in hosts) {
-            val cacheKey = "$goDnsArg|$host"
-            val cached = resolveCache[cacheKey]
-            if (cached != null && now - cached.first < RESOLVE_TTL_MS && cached.second.isNotEmpty()) {
-                out.addAll(cached.second)
-                continue
-            }
-            val addrs = runCatching {
-                AppDnsResolver.lookupAForBypass(goDnsArg, host)
-            }.getOrElse {
-                Log.w(TAG, "bypass DNS resolve failed for $host: ${it.message}")
-                emptySet()
-            }
-            val effective = if (addrs.isNotEmpty()) {
-                addrs
-            } else {
-                // при сбое DNS (часто при уже поднятом VPN) оставляем прошлые IP
-                val stale = cached?.second.orEmpty()
-                if (stale.isEmpty()) {
-                    Log.w(TAG, "bypass DNS empty for $host, no stale cache")
-                } else {
-                    Log.w(TAG, "bypass DNS empty for $host, keep ${stale.size} stale IP(s)")
-                }
-                stale
-            }
-            if (effective.isNotEmpty()) {
-                resolveCache[cacheKey] = now to effective
-                out.addAll(effective)
-            }
+        val cacheKey = "$goDnsArg|$host"
+        val cached = resolveCache[cacheKey]
+        if (cached != null && now - cached.first in 0 until RESOLVE_TTL_MS) return cached.second
+        val addresses = AppDnsResolver.lookupAForBypass(goDnsArg, host, 650)
+        if (addresses.isNotEmpty() && !Thread.currentThread().isInterrupted) {
+            resolveCache[cacheKey] = now to addresses
         }
-        return out
+        return addresses
     }
 
-    private fun parseCidr(raw: String): Ipv4Cidr? {
+    internal fun parseCidr(raw: String): Ipv4Cidr? {
         val s = raw.trim()
         val slash = s.indexOf('/')
         if (slash < 0) {
