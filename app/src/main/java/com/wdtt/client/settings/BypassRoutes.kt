@@ -32,15 +32,19 @@ import java.util.concurrent.TimeUnit
  */
 object BypassRoutes {
     private const val TAG = "BypassRoutes"
-    /**
-     * Макс. число правил (доменов/IP/CIDR) в списке обхода.
-     * ~100 доменов → обычно 150–300 /32; компактный AllowedIPs остаётся в лимите Binder.
-     */
+    /** Пользовательские правила. Встроенные домены учитываются отдельно. */
     const val MAX_RULES = 100
     /** Макс. число IP/сетей-дыр после DNS (несколько A на домен). */
     private const val MAX_EXCLUDE_PREFIXES = 400
-    /** Лимит префиксов AllowedIPs после вычитания. Больше → Binder/TransactionTooLarge. */
-    private const val MAX_ALLOWED_PREFIXES = 2000
+    /** Bound Android's route list on legacy builders and on WireGuard. */
+    internal const val MAX_ALLOWED_PREFIXES = 3072
+    // A public preset must never turn a DNS sinkhole or a local address into an exception.
+    private val reserved = listOf(
+        "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16",
+        "172.16.0.0/12", "192.0.0.0/24", "192.0.2.0/24", "192.168.0.0/16", "198.18.0.0/15",
+        "198.51.100.0/24", "203.0.113.0/24", "224.0.0.0/3"
+    ).map { requireNotNull(parseCidr(it)) }
+
     private val dnsPool = Executors.newFixedThreadPool(16) { task ->
         Thread(task, "direct-dns").apply { isDaemon = true }
     }
@@ -63,6 +67,7 @@ object BypassRoutes {
         /** Краткие строки «host → ip, ip» для подсказки в UI. */
         val resolvedPreview: List<String> = emptyList(),
         val incomplete: List<String> = emptyList(),
+        val excludedNetworks: List<Ipv4Cidr> = emptyList(),
     )
 
     fun parseRules(raw: String): List<String> {
@@ -154,15 +159,15 @@ object BypassRoutes {
         autoRefreshJob = null
     }
 
-    fun buildAllowedIps(rawRules: String, context: Context): BuildResult {
+    fun buildAllowedIps(rawRules: String, context: Context, compact: Boolean = false): BuildResult {
         if (rawRules.isBlank()) return BuildResult("0.0.0.0/0", 0, emptyList(), false)
         val goDnsArg = runBlocking(Dispatchers.IO) {
             SettingsStore(context.applicationContext).resolveGoDnsArg()
         }
-        return buildRoutes(rawRules) { resolveHost(goDnsArg, it) }
+        return buildRoutes(rawRules, compact) { resolveHost(goDnsArg, it) }
     }
 
-    internal fun buildRoutes(rawRules: String, resolve: (String) -> Set<Ipv4Cidr>): BuildResult {
+    internal fun buildRoutes(rawRules: String, compact: Boolean = false, resolve: (String) -> Set<Ipv4Cidr>): BuildResult {
         val rules = parseRules(rawRules).take(MAX_RULES + russianServices.sumOf { it.sites.size })
         // Параллельный резолв всех доменных правил
         data class RuleResult(
@@ -175,7 +180,10 @@ object BypassRoutes {
         val hosts = rules.filter { parseRule(it) == null }.flatMap { domainLookupHosts(it).orEmpty() }.distinct()
         val queries = hosts.map { host -> Callable { resolve(host) } }
         val answers = hosts.zip(dnsPool.invokeAll(queries, 2200L, TimeUnit.MILLISECONDS)).associate { (host, future) ->
-            host to runCatching { future.get() }.getOrDefault(emptySet())
+            val answers = runCatching { future.get() }.getOrDefault(emptySet())
+            host to if (host in presetDomains) answers.filter { address ->
+                address.prefixLen == 32 && reserved.none { it.contains(address) }
+            } else answers
         }
         val ruleResults = rules.map { rule ->
             val literal = parseRule(rule)
@@ -209,7 +217,7 @@ object BypassRoutes {
         // и отбрасывало хвост списка (ya.ru и т.п.).
         var allowed = complementCidrs(capped)
         var appliedExcludes = capped.size
-        if (allowed.size > MAX_ALLOWED_PREFIXES) {
+        if (!compact && allowed.size > MAX_ALLOWED_PREFIXES) {
             truncated = true
             // Подбираем максимальное число excludes, которое влезает в лимит
             var lo = 0
@@ -253,6 +261,7 @@ object BypassRoutes {
         }
         return BuildResult(
             incomplete = incomplete,
+            excludedNetworks = capped.take(appliedExcludes),
             allowedIps = allowed.joinToString(", ") { it.toString() },
             excludeCount = appliedExcludes,
             unresolved = unresolved,

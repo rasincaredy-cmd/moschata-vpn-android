@@ -2,6 +2,7 @@ package com.wdtt.client
 
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.IpPrefix
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
@@ -100,10 +101,18 @@ class RawTunVpnService : VpnService() {
         } else {
             (installed + packageName).forEach { builder.addDisallowedApplication(it) }
         }
-        val routes = BypassRoutes.buildAllowedIps(rules.raw, applicationContext)
-        routes.allowedIps.split(',').forEach {
-            val cidr = it.trim()
-            builder.addRoute(cidr.substringBefore('/'), cidr.substringAfter('/').toInt())
+        val routes = BypassRoutes.buildAllowedIps(rules.raw, applicationContext, compact = Build.VERSION.SDK_INT >= 33)
+        if (Build.VERSION.SDK_INT >= 33) {
+            // Android resolves the longest prefix first. No allowBypass() or widened ranges.
+            builder.addRoute("0.0.0.0", 0)
+            for (net in routes.excludedNetworks) {
+                builder.excludeRoute(IpPrefix(AppDnsResolver.ipv4ToInet(net.network), net.prefixLen))
+            }
+        } else {
+            routes.allowedIps.split(',').forEach {
+                val cidr = it.trim()
+                builder.addRoute(cidr.substringBefore('/'), cidr.substringAfter('/').toInt())
+            }
         }
 
         closeTun()

@@ -6,6 +6,8 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.ExpandLess
 import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material3.*
@@ -25,6 +27,11 @@ internal fun PresetList(rules: DirectRules, apps: List<AppItem>, store: Settings
     val scope = rememberCoroutineScope()
     val colors = MaterialTheme.colorScheme
     val installed = remember(apps) { apps.associateBy { it.packageName } }
+    val labels = remember(installed) { installed.mapValues { it.value.name } }
+    var query by rememberSaveable { mutableStateOf("") }
+    val sections = remember(query, labels) {
+        russianServices.filter { it.matches(query, labels) }.groupBy { it.category }
+    }
     var expanded by rememberSaveable { mutableStateOf<String?>(null) }
     var details by rememberSaveable { mutableStateOf(false) }
     fun update(action: suspend () -> Unit) {
@@ -39,7 +46,7 @@ internal fun PresetList(rules: DirectRules, apps: List<AppItem>, store: Settings
                 Column(Modifier.weight(1f)) {
                     Text("Российские сервисы", fontWeight = FontWeight.SemiBold)
                     Text(if (rules.onlySelected) "В режиме «Только VPN» пресеты отключены"
-                        else "Из белого списка · " + rules.groups.size + " из " + russianServices.size,
+                        else "Выбрано · " + rules.groups.size + " из " + russianServices.size,
                         color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
                 }
                 Switch(rules.usePresets, enabled = rules.enabled && !rules.onlySelected,
@@ -51,20 +58,25 @@ internal fun PresetList(rules: DirectRules, apps: List<AppItem>, store: Settings
             val packages = current?.packages ?: snapshot.apps.intersect(installed.keys)
             val routes = current?.routes
             val unresolved = routes?.unresolved.orEmpty()
-            if (routes?.truncated == true) {
-                Text("Не все адреса удалось исключить · " + routes.incomplete.joinToString(),
+            val incomplete = routes?.incomplete.orEmpty()
+            if (incomplete.isNotEmpty() || unresolved.isNotEmpty()) {
+                Text("Не все правила применены · " + (incomplete.size + unresolved.size),
                     color = colors.error, style = MaterialTheme.typography.bodySmall)
-            }
-            if (unresolved.isNotEmpty()) {
-                Text("Без адреса IPv4 · " + unresolved.joinToString(), color = colors.error,
-                    style = MaterialTheme.typography.bodySmall)
             }
             TextButton(onClick = { details = !details }) {
                 Text(if (details) "Свернуть список" else if (current == null) "Все выбранные правила" else "Правила этого подключения")
                 Icon(if (details) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore, null)
             }
             if (details) {
-                val sites = snapshot.sites - unresolved.toSet() - routes?.incomplete.orEmpty().toSet()
+                if (incomplete.isNotEmpty()) {
+                    Text("Исключены не полностью · " + incomplete.joinToString(),
+                        color = colors.error, style = MaterialTheme.typography.bodySmall)
+                }
+                if (unresolved.isNotEmpty()) {
+                    Text("Без подходящего IPv4 · " + unresolved.joinToString(),
+                        color = colors.error, style = MaterialTheme.typography.bodySmall)
+                }
+                val sites = snapshot.sites - unresolved.toSet() - incomplete.toSet()
                 Text(if (snapshot.whitelist) "Через VPN идут только эти приложения" else "Приложения без VPN",
                     fontWeight = FontWeight.Medium)
                 Text(packages.sorted().joinToString("\n") { installed[it]?.name ?: it }.ifBlank { "Нет" },
@@ -75,42 +87,62 @@ internal fun PresetList(rules: DirectRules, apps: List<AppItem>, store: Settings
                     Modifier.padding(vertical = 10.dp), style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
             }
         }
-        items(russianServices, key = { it.key }) { group ->
-            val selected = group.key !in rules.disabled
-            val open = expanded == group.key
-            HorizontalDivider(color = colors.outlineVariant)
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Row(Modifier.weight(1f).clickable { expanded = if (open) null else group.key }
-                    .padding(vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Icon(if (open) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,
-                        if (open) "Свернуть" else "Изменить", tint = colors.onSurfaceVariant)
-                    Column(Modifier.padding(start = 8.dp)) {
-                        Text(group.name, fontWeight = FontWeight.Medium)
-                        val sites = group.sites.count { "site/$it" !in rules.disabled }
-                        val count = group.apps.count { "app/$it" !in rules.disabled && it in installed }
-                        Text("Сайты · $sites   Приложения · $count", color = colors.onSurfaceVariant,
-                            style = MaterialTheme.typography.bodySmall)
-                    }
-                }
-                Switch(selected && rules.usePresets, enabled = rules.usePresets, onCheckedChange = { value ->
-                    update { store.enablePresetEntry(group.key, value) }
-                })
+        item {
+            OutlinedTextField(
+                query, { query = it }, Modifier.fillMaxWidth().padding(bottom = 8.dp),
+                placeholder = { Text("Сервис, сайт или приложение", fontSize = 13.sp) },
+                singleLine = true,
+                leadingIcon = { Icon(Icons.Outlined.Search, null) },
+                trailingIcon = if (query.isEmpty()) null else {
+                    { IconButton(onClick = { query = "" }) { Icon(Icons.Outlined.Close, "Очистить поиск") } }
+                },
+                shape = MaterialTheme.shapes.large
+            )
+            if (sections.isEmpty()) Text("Ничего не найдено. Свои правила можно добавить во вкладках «Сайты» и «Приложения».",
+                style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+        }
+        sections.forEach { (category, services) ->
+            item(key = category) {
+                Text(category, Modifier.padding(top = 12.dp, bottom = 8.dp), color = colors.primary,
+                    style = MaterialTheme.typography.labelLarge)
             }
-            if (open) {
-                group.sites.forEach { host ->
-                    PresetEntry(host, "site/$host", rules, selected, host in rules.manualSites) { key, on ->
-                        update { store.enablePresetEntry(key, on) }
+            items(services, key = { it.key }) { group ->
+                val selected = group.key !in rules.disabled
+                val open = expanded == group.key
+                HorizontalDivider(color = colors.outlineVariant)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Row(Modifier.weight(1f).clickable { expanded = if (open) null else group.key }
+                        .padding(vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Icon(if (open) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,
+                            if (open) "Свернуть" else "Изменить", tint = colors.onSurfaceVariant)
+                        Column(Modifier.padding(start = 8.dp)) {
+                            Text(group.name, fontWeight = FontWeight.Medium)
+                            val sites = group.sites.count { "site/$it" !in rules.disabled }
+                            val count = group.apps.count { "app/$it" !in rules.disabled && it in installed }
+                            Text("Сайты · $sites   Приложения · $count", color = colors.onSurfaceVariant,
+                                style = MaterialTheme.typography.bodySmall)
+                        }
                     }
+                    Switch(selected && rules.usePresets, enabled = rules.usePresets, onCheckedChange = { value ->
+                        update { store.enablePresetEntry(group.key, value) }
+                    })
                 }
-                group.apps.forEach { pkg ->
-                    val label = installed[pkg]?.name ?: "Не установлено"
-                    PresetEntry("$label\n$pkg", "app/$pkg", rules, selected, pkg in rules.manualApps && !rules.onlySelected) { key, on ->
-                        update { store.enablePresetEntry(key, on) }
+                if (open) {
+                    group.sites.forEach { host ->
+                        PresetEntry(host, "site/$host", rules, selected, host in rules.manualSites) { key, on ->
+                            update { store.enablePresetEntry(key, on) }
+                        }
+                    }
+                    group.apps.forEach { pkg ->
+                        val label = installed[pkg]?.name ?: "Не установлено"
+                        PresetEntry("$label\n$pkg", "app/$pkg", rules, selected, pkg in rules.manualApps && !rules.onlySelected) { key, on ->
+                            update { store.enablePresetEntry(key, on) }
+                        }
                     }
                 }
             }
         }
-        if (rules.disabled.isNotEmpty() && rules.usePresets) item {
+        if (query.isBlank() && rules.disabled.isNotEmpty() && rules.usePresets) item {
             TextButton(onClick = { update { store.resetPresets() } }) { Text("Восстановить пресеты") }
         }
     }
