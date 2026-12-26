@@ -51,8 +51,6 @@ object TunnelManager {
     private var isExtendedNotificationStats = false
     @Volatile
     private var isConnectionPipelineEnabled = true
-    private var lastAutoUnbindProfileId: String = ""
-    private var lastAutoUnbindAtMs: Long = 0L
 
     // Error counters for circuit breaker
     private var floodCount = 0
@@ -917,7 +915,9 @@ object TunnelManager {
         readerJob = scope.launch {
             val observedProcess = process ?: return@launch
             val reader = observedProcess.inputStream.bufferedReader()
-            val startup = TunnelStartup(transportPipelineStep())
+            val step = transportPipelineStep()
+            val startup = TunnelStartup(step)
+            val direct = currentParams?.isAmneziaWgDirect == true
             fun current() = isActive && process === observedProcess && currentParams != null
             var collectingConfig = false
             val configBuilder = StringBuilder()
@@ -966,40 +966,8 @@ object TunnelManager {
                     // 0. FATAL AUTH — мгновенная остановка (пароль / срок / устройство)
                     if (lineTrim.contains("FATAL_AUTH")) {
                         val isDeviceMismatch = lineTrim.contains("другому устройству")
-                        if (isDeviceMismatch) {
-                            val ctx = lastContext?.get()?.applicationContext
-                            val profId = activeProfileId
-                            val nowUnbind = System.currentTimeMillis()
-                            val canAutoUnbind = ctx != null && profId.isNotBlank() &&
-                                (profId != lastAutoUnbindProfileId || nowUnbind - lastAutoUnbindAtMs > 30_000L)
-                            if (canAutoUnbind) {
-                                lastAutoUnbindProfileId = profId
-                                lastAutoUnbindAtMs = nowUnbind
-                                scope.launch {
-                                    val store = ProfilesStore(ctx!!)
-                                    val profile = store.profiles.first().find { it.id == profId }
-                                    val subUrl = profile?.groupId?.let { gid ->
-                                        store.subscriptions.first().find { it.groupId == gid }?.url
-                                    }
-                                    if (profile != null && !subUrl.isNullOrBlank()) {
-                                        updateLog("auto_unbind", "[ВК] Сброс старой привязки устройства через подписку…", 5, false)
-                                        val unbindRes = ProfileUnbindHelper.unbindProfile(ctx, profile, subscriptionUrl = subUrl)
-                                        if (unbindRes.isSuccess) {
-                                            withContext(Dispatchers.Main) {
-                                                stop(force = true)
-                                            }
-                                            delay(450)
-                                            withContext(Dispatchers.Main) {
-                                                TunnelControl.startFromSavedSettings(ctx)
-                                            }
-                                            return@launch
-                                        }
-                                    }
-                                    handleCriticalError("\uD83D\uDD12 Пароль привязан к другому устройству. Нажмите «Отвязать» и попробуйте снова.")
-                                }
-                                return@forEachLine
-                            }
-                        }
+                        // Changing a binding needs an explicit confirmation. A detached
+                        // retry can outlive this process and stop the next connection.
                         val reason = when {
                             lineTrim.contains("неверный пароль") -> "Неверный пароль подключения"
                             lineTrim.contains("истёк") -> "Срок действия пароля истёк"
@@ -1124,6 +1092,11 @@ object TunnelManager {
                         }
                     }
 
+                    if (lineTrim == "[RAW_LINK] UP") {
+                        startup.onEngineLine(lineTrim)
+                        updateLog("raw_reply", "[RAW] Сервер ответил после запуска VPN", 1, false)
+                        return@forEachLine
+                    }
                     if (lineTrim.startsWith("[CONFIG]")) {
                         startup.requested(android.os.SystemClock.elapsedRealtime())
                         updateLog("config_request", "Запрос настроек туннеля…", 1)
@@ -1142,10 +1115,24 @@ object TunnelManager {
                             lastActiveAtMs = now
                             wrapAuthTimeoutCount = 0
                         }
-                        // A relay can be allocated long before Android has a VPN.
-                        if (!running.value && startup.ready(active)) {
+                        val interfaceUp = when (step) {
+                            ConnectionStep.RAW -> RawTunEngine.hasLiveInterface()
+                            ConnectionStep.VPN -> wgHelper?.hasHandshake() == true
+                            else -> false
+                        }
+                        if (!current() || !observedProcess.isAlive) return@forEachLine
+                        if (!running.value && isConnecting.value && startup.ready(active, interfaceUp, direct)) {
                             markRunning(true)
                             isConnecting.value = false
+                            android.util.Log.i("WDTT", "Tunnel confirmed: $step")
+                        } else if (running.value && !isReconnecting.value && (active == 0 ||
+                                (step == ConnectionStep.RAW && !interfaceUp))) {
+                            isConnecting.value = true
+                            markRunning(false)
+                            attemptSince.value = android.os.SystemClock.elapsedRealtime()
+                            stage.value = ConnectionStage.VERIFY
+                            reconnectAll("потеряно подтверждение туннеля", force = true)
+                            return@forEachLine
                         }
                         if (running.value && active > 0) {
                             finishConnectionPipeline()
@@ -1720,7 +1707,7 @@ object TunnelManager {
                 // Bound startup even if the optional log diagram is hidden or no stats arrive.
                 val elapsed = android.os.SystemClock.elapsedRealtime()
                 if (ManlCaptchaWebViewManager.isCaptchaPending) waitingSince = elapsed
-                if (!params.isAmneziaWgDirect && isConnecting.value && !running.value &&
+                if (isConnecting.value && !running.value &&
                     elapsed - waitingSince >= 45_000L) {
                     handleCriticalError("Время ожидания истекло. " + stage.value.description)
                     return@launch
@@ -1863,6 +1850,7 @@ object TunnelManager {
 
         scope.launch {
             reconnectMutex.withLock {
+                if (currentParams !== params) return@launch
                 val now = System.currentTimeMillis()
                 if (!force && now - lastReconnectAtMs < MIN_RECONNECT_INTERVAL_MS) {
                     updateLog("reconnect_skip", "Переподключение уже выполняется…", 50, false)
@@ -1897,6 +1885,7 @@ object TunnelManager {
                             }
                         }
                     }
+                    if (currentParams !== params) return@withLock
                     activeWorkers.value = 0
                     processStartedAtMs = 0L
                     lastActiveAtMs = 0L
@@ -1905,6 +1894,7 @@ object TunnelManager {
                     isConnecting.value = true
                     markRunning(false)
                     config.value = null
+                    if (currentParams !== params) return@withLock
                     start(context, params, isSwitching = true)
                     startJob?.join()
                     if (currentParams == null || process == null) return@withLock
@@ -1928,7 +1918,11 @@ object TunnelManager {
 
     fun pause() {
         if (!running.value) return
-        killProcess() // Не ставим running=false, чтоб сервис не умер
+        isReconnecting.value = true
+        attemptSince.value = android.os.SystemClock.elapsedRealtime()
+        stage.value = ConnectionStage.NETWORK
+        notificationStats.value = stage.value.description
+        killProcess() // Keep the service alive until the network returns.
         activeWorkers.value = 0
     }
 
@@ -2128,6 +2122,7 @@ object TunnelManager {
         val wasActiveOrConnecting = running.value || isConnecting.value
         markRunning(false)
         isConnecting.value = false
+        isReconnecting.value = false
         activeWorkers.value = 0
         notificationStats.value = "Ожидание данных..."
         if (wasActiveOrConnecting && lastFatalError.value == null) {

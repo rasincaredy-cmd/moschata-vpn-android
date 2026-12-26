@@ -23,7 +23,7 @@ object RawTunEngine {
     private const val TAG = "RawTunEngine"
     private val mutex = Mutex()
 
-    private var activeIp = ""
+    @Volatile private var activeIp = ""
     private var activeDnsCsv = ""
     private var activeMtu = 0
     private var reuseTunOnNextStart = false
@@ -34,6 +34,17 @@ object RawTunEngine {
 
     fun isReady(): Boolean =
         running && RawTunVpnService.instance?.currentTunFd()?.fileDescriptor?.valid() == true
+
+    // Our process is excluded from the VPN, so its default network is the
+    // underlying Wi-Fi/mobile network. Match the VPN address on the TUN itself.
+    fun hasLiveInterface(): Boolean {
+        if (!isReady()) return false
+        val ip = BypassRoutes.parseCidr(activeIp) ?: return false
+        return runCatching {
+            val link = java.net.NetworkInterface.getByInetAddress(AppDnsResolver.ipv4ToInet(ip.network))
+            link != null && link.isUp && !link.isLoopback
+        }.getOrDefault(false)
+    }
 
     private fun diag(message: String, isError: Boolean = false) {
         Log.i(TAG, message)

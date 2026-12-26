@@ -834,7 +834,7 @@ class TunnelService : Service() {
         val notification = createNotification(text)
         // Обновляем через startForeground — так надёжнее на Android 13+ и китайских прошивках.
         startPersistentForeground(notification)
-        TunnelWidgetProvider.updateWidgetState(applicationContext, TunnelManager.running.value, text)
+        TunnelWidgetProvider.updateWidgetState(applicationContext, TunnelManager.running.value && !TunnelManager.isReconnecting.value, text)
         QuickToggleTileService.requestTileUpdate(applicationContext)
         AppShortcuts.refreshAsync(applicationContext)
     }

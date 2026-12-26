@@ -24,7 +24,7 @@ class WireGuardHelper(context: Context) {
     private companion object {
         const val EMPTY_WHITELIST_MESSAGE = "В режиме БС выберите хотя бы одно приложение"
         val wgMutex = Mutex()
-        var sharedTunnel: WgTunnel? = null
+        @Volatile var sharedTunnel: WgTunnel? = null
         var disabledByEmptyWhitelist = false
     }
 
@@ -164,6 +164,15 @@ class WireGuardHelper(context: Context) {
                 }
             }
         }
+    }
+
+    fun hasHandshake(): Boolean {
+        val tunnel = sharedTunnel ?: return false
+        return runCatching {
+            val stats = backend.getStatistics(tunnel)
+            stats.peers().any { (stats.peer(it)?.latestHandshakeEpochMillis() ?: 0L) > 0L } &&
+                backend.getState(tunnel) == Tunnel.State.UP && sharedTunnel === tunnel
+        }.getOrDefault(false)
     }
 
     suspend fun watchdogState(): WatchdogState = wgMutex.withLock {

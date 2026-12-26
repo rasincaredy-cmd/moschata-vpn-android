@@ -44,6 +44,7 @@ import com.wdtt.client.ui.LogsTab
 import com.wdtt.client.ui.detector.WhiteListDetailsSheet
 import com.wdtt.client.ui.detector.WhiteListTestCard
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
 private enum class DashboardVpnMode {
@@ -451,6 +452,11 @@ fun DashboardScreen(
                                 if (tryBypass) TextButton(onClick = ::toggle) { Text("Повторить") }
                                 TextButton(onClick = { currentOverlayScreen = "logs" }) { Text("Журнал") }
                                 TextButton(onClick = { dismissedError = true }) { Text("Скрыть") }
+                            }
+                            if (error.contains("привязан", true) && activeProfile != null && activeProfile.password.isNotBlank()) {
+                                TextButton(onClick = { unbindTargetProfile = activeProfile }, enabled = !unbindBusy) {
+                                    Text("Привязать к этому телефону")
+                                }
                             }
                             val errText = error
                             if (errText.contains("анонимный", true) || errText.contains("аккаунт VK", true)) {
@@ -862,11 +868,6 @@ fun DashboardScreen(
                             }
                         }
                     }
-                    if (error != null && activeProfile != null && activeProfile.password.isNotBlank()) {
-                        TextButton(onClick = { unbindTargetProfile = activeProfile }, enabled = !unbindBusy) {
-                            Text("Отвязать устройство")
-                        }
-                    }
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                     WhiteListTestCard(
                         onOpenDetails = { showWhiteListDetails = true },
@@ -971,11 +972,10 @@ fun DashboardScreen(
         val target = unbindTargetProfile!!
         AlertDialog(
             onDismissRequest = { if (!unbindBusy) unbindTargetProfile = null },
-            title = { Text("Отвязать устройство?", fontWeight = FontWeight.Bold) },
+            title = { Text("Сменить устройство?", fontWeight = FontWeight.Bold) },
             text = {
                 Text(
-                    "Сбросить привязку устройства для профиля «${cleanProfileDisplayName(target.name, "Обход БС")}»?\n\n" +
-                    "Сервер очистит запомненный идентификатор устройства (Device ID)."
+                    "Сбросить привязку профиля и подключить VPN на этом телефоне? На другом устройстве этот профиль может перестать работать."
                 )
             },
             confirmButton = {
@@ -989,7 +989,11 @@ fun DashboardScreen(
                             unbindBusy = false
                             unbindTargetProfile = null
                             if (res.isSuccess) {
-                                Toast.makeText(context, "Устройство отвязано от сервера!", Toast.LENGTH_SHORT).show()
+                                if (settingsStore.currentProfileId.first() == target.id &&
+                                    !TunnelManager.running.value && !TunnelManager.isConnecting.value) {
+                                    TunnelManager.lastFatalError.value = null
+                                    onToggleConnection()
+                                }
                             } else {
                                 Toast.makeText(context, "Ошибка отвязки: ${res.exceptionOrNull()?.message}", Toast.LENGTH_LONG).show()
                             }
@@ -997,7 +1001,7 @@ fun DashboardScreen(
                     },
                     enabled = !unbindBusy
                 ) {
-                    Text(if (unbindBusy) "Сброс…" else "Отвязать")
+                    Text(if (unbindBusy) "Сброс…" else "Подключить")
                 }
             },
             dismissButton = {

@@ -7,28 +7,45 @@ import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
+import java.net.URI
 import java.net.URLEncoder
 
 object ProfileUnbindHelper {
+    // Official storage links serve static JSON. Only the matching Moschata
+    // subscription token belongs on our HTTPS management endpoint.
+    internal fun endpoint(raw: String): String? {
+        val uri = runCatching { URI(raw.trim()) }.getOrNull() ?: return null
+        if (!uri.scheme.equals("https", true) || uri.host == null || uri.rawUserInfo != null) return null
+        if (uri.host.equals("storage.yandexcloud.net", true)) {
+            if (uri.port !in setOf(-1, 443)) return null
+            val token = Regex("""/moschata/sub/([A-Za-z0-9_-]+)\.json""")
+                .matchEntire(uri.rawPath)?.groupValues?.get(1) ?: return null
+            return "https://201.58.182.65/sub/$token/unbind"
+        }
+        val path = uri.rawPath.trimEnd('/')
+        if (!Regex("""(?:/[^/]+)*/sub/[A-Za-z0-9_-]+""").matches(path)) return null
+        return "https://"+uri.rawAuthority+path+"/unbind"
+    }
+
 
     suspend fun unbindProfile(
         context: Context,
         profile: ConnectionProfile,
         subscriptionUrl: String? = null
     ): Result<Unit> = withContext(Dispatchers.IO) {
-        // 1. Если профиль получен из ссылки подписки — вызываем защищённый эндпоинт бота
-        val subUrl = subscriptionUrl?.takeIf { it.isNotBlank() }
-        if (subUrl != null && subUrl.startsWith("http", ignoreCase = true)) {
-            val unbindEndpoint = if (subUrl.endsWith("/")) "${subUrl}unbind" else "$subUrl/unbind"
-            val res = callBotSubUnbind(unbindEndpoint, profile.password)
-            if (res.isSuccess) {
-                return@withContext Result.success(Unit)
-            }
+        // Empty or wildcard requests would affect every profile in the subscription.
+        val password = profile.password
+        if (password.isBlank() || password.trim() in setOf("all", "*")) {
+            return@withContext Result.failure(IllegalArgumentException("Выберите отдельный профиль"))
+        }
+        val api = subscriptionUrl?.let(::endpoint)
+        if (api != null) {
+            val result = callBotSubUnbind(api, password)
+            if (result.isSuccess || api.startsWith("https://201.58.182.65/")) return@withContext result
         }
 
         // 2. Резервный путь: прямой вызов контрольного challenge/unbind API сервера qWDTT
         val host = PeerAddress.host(profile.peer)
-        val password = profile.password
         if (host.isBlank() || password.isBlank()) {
             return@withContext Result.failure(IllegalArgumentException("Не указан адрес сервера или пароль профиля"))
         }
@@ -78,6 +95,7 @@ object ProfileUnbindHelper {
             val url = URL(endpoint)
             conn = (url.openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
+                instanceFollowRedirects = false
                 connectTimeout = 8000
                 readTimeout = 12000
                 doOutput = true
@@ -94,15 +112,19 @@ object ProfileUnbindHelper {
 
             val code = conn.responseCode
             if (code in 200..299) {
-                Result.success(Unit)
+                val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { JSONObject(it.readText()) }
+                if (body.optBoolean("ok") && body.optBoolean("unbound") &&
+                    !(body.has("was_bound") && body.isNull("was_bound"))) {
+                    Result.success(Unit)
+                } else Result.failure(IllegalStateException("Сервер не подтвердил сброс привязки"))
             } else {
                 val errBody = conn.errorStream?.bufferedReader()?.use { it.readText() } ?: ""
                 val msg = runCatching { JSONObject(errBody).optString("error") }.getOrNull()
                     ?.takeIf { it.isNotBlank() } ?: "HTTP $code"
                 Result.failure(IllegalStateException(msg))
             }
-        } catch (e: Exception) {
-            Result.failure(e)
+        } catch (_: Exception) {
+            Result.failure(IllegalStateException("Сервер подписки недоступен. Попробуйте через Wi-Fi"))
         } finally {
             conn?.disconnect()
         }

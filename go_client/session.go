@@ -552,11 +552,25 @@ func runSession(
 		defer t.Stop()
 
 		planner := newLivenessPlanner(liveness, time.Now())
+		var attached <-chan struct{}
+		if tp.RawMode {
+			attached = d.ready
+		}
 
 		for {
 			select {
 			case <-sessCtx.Done():
 				return
+			case <-attached:
+				attached = nil
+				if d.rawProbeSent.CompareAndSwap(false, true) {
+					pkt := makeKeepalive(deviceID)
+					select {
+					case slot.PrioCh <- pkt:
+					default:
+						putPktBuf(pkt)
+					}
+				}
 			case now := <-t.C:
 				st := planner.step(now, lowPowerMode.Load())
 				if st.dead {
@@ -671,6 +685,9 @@ func runSession(
 
 			// Ответ сервера на keepalive — пульс для проверки живости.
 			if n == 1 && b[0] == keepaliveByte {
+				if tp.RawMode && !d.rawConfirmed.Load() {
+					d.confirmRawLink()
+				}
 				liveness.notePong(time.Now())
 				turnHealth.markHealthy(turnAddr)
 				continue

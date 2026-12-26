@@ -9,7 +9,8 @@ enum class ConnectionStage(val description: String) {
     SERVER("Ждём ответ сервера"),
     CONFIG("Получаем настройки VPN"),
     ROUTES("Настраиваем VPN на телефоне"),
-    VERIFY("Проверяем соединение");
+    VERIFY("Проверяем соединение"),
+    NETWORK("Ждём сеть");
 
     fun after(line: String): ConnectionStage {
         if (this >= CONFIG) return this
@@ -37,6 +38,7 @@ fun connectionFailure(message: String, regular: Boolean, stage: ConnectionStage)
     message.contains("приложени", true) -> "Выберите приложения для VPN"
     message.contains("AmneziaWG", true) -> "Обычный VPN не отвечает"
     stage == ConnectionStage.ROUTES -> "Android не смог запустить VPN"
+    stage == ConnectionStage.VERIFY -> "Связь через VPN не подтверждена"
     stage == ConnectionStage.CONFIG -> "Сервер не прислал настройки VPN"
     stage == ConnectionStage.TEAMS -> "VK Teams не ответил"
     stage == ConnectionStage.VK -> "Не удалось войти в VK"

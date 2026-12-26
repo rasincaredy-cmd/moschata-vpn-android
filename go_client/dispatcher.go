@@ -107,6 +107,8 @@ type Dispatcher struct {
 	firstPktDown  uint32
 	firstReadErr  uint32
 	firstWriteErr uint32
+	rawProbeSent  atomic.Bool
+	rawConfirmed  atomic.Bool
 
 	// Диагностика TUN-пути (rawtun): сколько пакетов реально прочитано из TUN,
 	// сколько ушло в воркеры (SendCh/PrioCh) и сколько молча дропнуто из-за
@@ -164,6 +166,18 @@ func NewDispatcherPendingTUN(ctx context.Context, stats *Stats) *Dispatcher {
 func (d *Dispatcher) AttachTUN(f *os.File) {
 	d.tunFile = f
 	close(d.ready)
+}
+
+// Do not confirm a session from an early relay registration. A reply
+// received after AttachTUN also works when the phone has no app traffic.
+func (d *Dispatcher) confirmRawLink() {
+	select {
+	case <-d.ready:
+		if d.tunFile != nil && d.rawConfirmed.CompareAndSwap(false, true) {
+			log.Println("[RAW_LINK] UP")
+		}
+	default:
+	}
 }
 
 func (d *Dispatcher) Shutdown() {
@@ -426,7 +440,10 @@ func (d *Dispatcher) writeLoop() {
 					if atomic.CompareAndSwapUint32(&d.firstWriteErr, 0, 1) {
 						rawDiagf("writeLoop: первая ошибка записи в tunFile: %v", err)
 					}
+					putPktBuf(pkt)
+					continue
 				}
+				d.confirmRawLink()
 				d.stats.TotalBytesDown.Add(int64(len(pkt)))
 				putPktBuf(pkt)
 				continue
